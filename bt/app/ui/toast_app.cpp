@@ -5,7 +5,6 @@
 #include "platform.h"
 #include "common/str.h"
 #include <cmath>
-#include <fmt/core.h>
 
 #include "clipboard.h"
 
@@ -349,14 +348,14 @@ namespace bt::ui {
                         match_rule r{url_host};
                         r.scope = match_scope::domain;
                         browser_submenu(
-                            fmt::format(ICON_MD_ADD_CIRCLE " Add rule for '{}'", url_host),
+                            format(ICON_MD_ADD_CIRCLE " Add rule for '{}'", url_host),
                             r);
                     }
                     if(!cp.process_name.empty()) {
                         match_rule r{cp.process_name};
                         r.loc = match_location::process_name;
                         browser_submenu(
-                            fmt::format(ICON_MD_ADD_CIRCLE " Add rule for process '{}'", cp.process_name),
+                            format(ICON_MD_ADD_CIRCLE " Add rule for process '{}'", cp.process_name),
                             r);
                     }
                     ImGui::Separator();
