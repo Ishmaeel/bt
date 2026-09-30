@@ -20,6 +20,12 @@ add_compile_definitions(UNICODE _UNICODE)
 
 if(WIN32)
     add_compile_definitions(NOMINMAX)   # Windows SDK overrides those
+
+    # Some newer/preview MSVC toolsets (e.g. 14.51.x) fail with
+    # "fatal error C1017: invalid integer constant expression" when evaluating
+    # "#if WIN32" (an undefined macro - only _WIN32 is predefined by MSVC).
+    # Defining WIN32 explicitly avoids tripping that compiler bug.
+    add_compile_definitions(WIN32=1)
     #add_compile_definitions(WIN32_LEAN_AND_MEAN)
 
     # statically link MSVC runtime in thrift to being fully self-contained.
