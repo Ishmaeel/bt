@@ -1,11 +1,19 @@
 #pragma once
 #include "app/url_pipeline.h"
-#include "app/config.h"
 #include "app/script_site.h"
+#include "state.h"
+#include "common/config.hpp"
 
-#define ProtoName "BrowserTamerHTM"
+#define ProtoNameDev "BrowserTamerHTMDev"
+#define ProtoNameRelease "BrowserTamerHTM"
 
-#define PdfProtoName "BrowserTamerPDF"
+#if _DEBUG
+#define ProtoName ProtoNameDev
+#else
+#define ProtoName ProtoNameRelease
+#endif
+
+//#define PdfProtoName "BrowserTamerPDF"
 
 #define CustomProtoName "x-bt"
 
@@ -13,13 +21,15 @@
 
 #define PortableMarkerName ".portable"
 
-#define LuaRulePrefix "rule_"
-
-#define LuaPipelinePrefix "ppl_"
-
 #define APP_SHORT_NAME "bt"
 
+#if _DEBUG
+#define APP_LONG_NAME "Browser Tamer Dev"
+#else
 #define APP_LONG_NAME "Browser Tamer"
+#endif
+
+#define CONFIG_NAME "Browser Tamer"
 
 #define APP_URL "https://www.aloneguid.uk/projects/bt/"
 
@@ -33,14 +43,16 @@
 
 #define APP_HELP_BASE_URL "https://www.aloneguid.uk/projects/bt/"
 
-#define APP_BUYMEACOFFEE_URL "https://www.buymeacoffee.com/alonecoffee"
+#define APP_DONATE_URL "https://www.aloneguid.uk/sponsor/"
 
 #define APP_REG_DESCRIPTION "Redirects open URLs to a browser of your choice."
 
-#define APP_VERSION "5.6.1"
-
-extern bt::config g_config;
+#define APP_VERSION "6.3.0"
 
 extern bt::url_pipeline g_pipeline;
 
 extern bt::script_site g_script;
+
+extern bt::state g_state;
+
+extern grey::common::config<bt::state> g_config;

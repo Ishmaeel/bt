@@ -1,10 +1,7 @@
 #include "config_app.h"
-#include "../../res.inl"
-#include "fmt/core.h"
-#include "win32/os.h"
-#include "win32/process.h"
-#include "win32/shell.h"
-#include "win32/user.h"
+#include "platform.h"
+#include <format>
+#include "process.h"
 #include "str.h"
 #include "stl.hpp"
 #include "fss.h"
@@ -14,110 +11,82 @@
 #include "../discovery.h"
 #include "../pipeline/replacer.h"
 #include "../../globals.h"
+#include "../../res.h"
 #include "../strings.h"
 #include "extra_widgets.hpp"
 #include "datetime.h"
+#include "common/os.h"
+#include "magic_enum/magic_enum.hpp"
 #include <algorithm>
 
+#include "btwidgets.h"
+#include "picker_app.h"
+#include "common/desktop_shell.h"
+
+#if PLATFORM_WINDOWS
+#include "common/win32/user.h"
+#include "common/win32/shell.h"
+#endif
+
 using namespace std;
-namespace w = grey::widgets;
+using namespace grey;
+using namespace grey::common;
+namespace w = widgets;
 
 namespace bt::ui {
-    config_app::config_app() :
-        title{string{APP_LONG_NAME} + " " + APP_VERSION},
-        wnd_config{title, &is_open},
-        wnd_health_dash{"Health"},
-        wnd_subs{"Substitutions", &show_subs},
-        wnd_scripting{strings::ScriptEditor, &show_scripting},
-        wnd_pv{strings::PipelineDebugger, &pv_show} {
-
-        app = grey::app::make(title, 900, 500);
-        app->initial_theme_id = g_config.theme_id;
-        app->win32_can_resize = true;
-        app->win32_center_on_screen = true;
-        app->load_fixed_font = true;
-
-        wnd_config
-            .has_menubar()
-            .no_titlebar()
-            .border(0)
-            .no_resize()
-            .no_collapse()
-            .fill_viewport()
-            .no_scroll();
-
-        wnd_health_dash
-            .border(1)
-            .no_collapse()
-            .center()
-            .no_scroll();
-
-        wnd_subs
-            .size(600, 300)
-            .border(1)
-            .center();
-
-        wnd_scripting
-            .size(800, 600)
-            .border(1)
-            .no_scroll();
-
-        wnd_pv
-            .size(800, 500)
-            .border(1)
-            .center();
-
-        float padding_bottom = 20 * app->scale;
-        w_left_panel = w::container{250 * app->scale, -padding_bottom}.resize_x();
-        w_right_panel = w::container{0, -padding_bottom}.border();
-
-        w_script_top_panel = w::container{0, 250 * app->scale}.resize_y();
+    config_app::config_app() : app{app::make(string{APP_LONG_NAME} + " " + APP_VERSION, {900, 600})} {
+        app->initial_theme_id = g_state.ui_theme;
+        app->can_resize = true;
+        app->center_on_screen = true;
+        app->fonts.load_all();
+        auto& opts = app->main_window_opts();
+        opts.has_menu_bar = true;
+        opts.open_ptr = &is_open;
 
         app->on_initialised = [this]() {
             app->preload_texture("logo", icon_png, icon_png_len);
             app->preload_texture("incognito", incognito_icon_png, incognito_icon_png_len);
             app->preload_texture("bt_chromium", chromium_icon_png, chromium_icon_png_len);
-            app->preload_texture("bt_gecko", gecko_icon_png, gecko_icon_png_len);
+            app->preload_texture("bt_gecko", gecko64_icon_png, gecko64_icon_png_len);
+            btw_on_app_initialised(*app);
         };
-
-        // in case config is not set, explicitly set it to default
-        if(!g_config.browsers.empty()) {
-            g_config.default_profile_long_id =
-                browser::get_default(g_config.browsers, g_config.default_profile_long_id)->long_id();
-        }
-
-        // re-create start menu shortcut in case it's missing
-        win32::shell::create_start_menu_shortcut(APP_LONG_NAME);
 
         check_health();
     }
 
     config_app::~config_app() {
-        g_config.commit();
     }
 
     void config_app::run() {
-        app->run([this](const grey::app& app) { return run_frame(); });
+        app->run([this]() { return run_frame(); });
     }
 
     void config_app::refresh_sys_info() {
         si_frame_time += ImGui::GetIO().DeltaTime;
-        if(si_frame_time >= 1) { // update every second
+        if(si_frame_time >= 1) {
+            // update every second
             si_frame_time = 0;
 
             // fetch new info and convert to string to avoid conversion in every frame
-            si_fps = fmt::format("{:.1f}", ImGui::GetIO().Framerate);
-            si_scale = fmt::format("{:.1f}", app->scale);
-            si_dpi = fmt::format("{}", win32::shell::get_dpi());
+            si_fps = format("{:.1f}", ImGui::GetIO().Framerate);
+            si_scale = format("{:.1f}", w::scale);
+            si_dpi = format("{}", grey::common::desktop_shell::get_current_monitor_dpi());
         }
     }
 
-    void config_app::check_health() {
+    void config_app::check_health(bool force) {
+        health_checked_time_sec += w::frame_delta();
+
+        // check health every 5 seconds
+        if(health_checked_time_sec < 5.0f && !force)
+            return;
+
+        health_checked_time_sec = 0;
         health_checks = setup::get_checks();
 
         health_succeeded = health_failed = 0;
 
-        for(auto& sc : health_checks) {
+        for(auto& sc: health_checks) {
             sc.recheck();
 
             if(sc.is_ok) {
@@ -129,34 +98,46 @@ namespace bt::ui {
     }
 
     bool config_app::run_frame() {
-        w::guard gw{wnd_config};
-
-        render_menu_bar();
-
-        if(g_config.browsers.empty()) {
+        if(g_state.browsers.empty()) {
             render_no_browsers();
         } else {
+            render_menu_bar();
+            if(g_state.browsers.empty()) return is_open;    // safety check
             render_browsers();
-        }
 
 #if _DEBUG
-        if(show_demo) {
-            ImGui::ShowDemoWindow(&show_demo);
-        }
+            if(show_demo) {
+                ImGui::ShowDemoWindow(&show_demo);
+            }
 #endif
 
-        render_status_bar();
+            render_status_bar();
 
-        if(show_subs)
-            render_subs_window();
+            if(show_subs)
+                render_subs_window();
 
-        if(show_scripting)
-            render_scripting_window();
+            if(show_scripting)
+                render_scripting_window();
 
-        if(pv_show)
-            render_pipe_visualiser_window();
+            if(pv_show)
+                render_pipe_visualiser_window();
 
-        w::notify_render_frame();
+            if(add_browser_show)
+                render_add_browser_window();
+
+            if(g_config.tick(ImGui::GetIO().DeltaTime)) {
+                //w::notify_info("state changed");
+            }
+        }
+
+        check_health();
+        w::toast_render_frame();
+
+        // end of frame actions
+        if(exec_rediscover) {
+            rediscover_browsers();
+            exec_rediscover = false;
+        }
 
         return is_open;
     }
@@ -165,35 +146,13 @@ namespace bt::ui {
         //w::menu_bar menu{menu_items, [this](const string& id) { handle_menu_click(id); }};
 
         if(w::menu_bar menu; menu) {
-
             if(w::menu m_file{"File"}; m_file) {
-                if(w::mi("Save configuration", true, ICON_MD_SAVE)) {
-                    g_config.commit();
-                    w::notify_info("Configuration saved.");
-                }
                 if(w::mi("Add custom browser", true, ICON_MD_ADD_CIRCLE)) {
-                    add_custom_browser_by_asking();
-                }
-               
-
-                if(w::menu m_ini{"config.ini", true, ICON_MD_SETTINGS}; m_ini) {
-                    if(w::mi("Open")) {
-                        win32::shell::exec(g_config.get_absolute_path(), "");
-                    }
-                    if(w::mi("Copy path")) {
-                        win32::os::set_clipboard_text(g_config.get_absolute_path());
-                        w::notify_info("Path copied to clipboard.");
-                    }
+                    add_browser_show = true;
                 }
 
-                if(w::menu m_csv{"hit_log.csv", true, ICON_MD_BOOK}; m_csv) {
-                    if(w::mi("Open")) {
-                        win32::shell::exec(rule_hit_log::i.get_absolute_path(), "");
-                    }
-                    if(w::mi("Copy path")) {
-                        win32::os::set_clipboard_text(rule_hit_log::i.get_absolute_path());
-                        w::notify_info("Path copied to clipboard.");
-                    }
+                if(w::mi("Open configuration directory", true, ICON_MD_FOLDER_OPEN)) {
+                    desktop_shell::open(grey::common::fss::get_config_dir(CONFIG_NAME));
                 }
 
                 w::sep();
@@ -203,96 +162,80 @@ namespace bt::ui {
             }
 
             if(w::menu m_tools{strings::MenuTools}; m_tools) {
+#if PLATFORM_WINDOWS
                 if(w::mi("Open Windows Defaults", true, ICON_MD_PSYCHOLOGY)) {
-                    win32::shell::open_default_apps();
+                    win32::shell::open_default_apps(APP_LONG_NAME, true);
                 }
+#endif
                 if(w::mi(strings::PipelineDebugger, true, ICON_MD_DIRECTIONS_RUN)) {
                     pv_show = !pv_show;
                 }
                 if(w::mi(strings::ScriptEditor, true, ICON_MD_CODE)) {
                     show_scripting = !show_scripting;
                 }
-                if(w::menu m{"Troubleshooting", true}; m) {
-                    if(w::mi("Re-register custom protocol")) {
-                        bt::setup::register_browser();
-                        w::notify_info("Custom prototol re-registered");
-                    }
-                    if(w::mi("Copy custom protocol")) {
-                        win32::os::set_clipboard_text(fmt::format("Computer\\HKEY_CURRENT_USER\\{}", bt::setup::get_custom_proto_reg_path()));
-                        w::notify_info("Registry path copied to clipboard.");
-                    }
-                    if(w::mi("Copy browser registration")) {
-                        win32::os::set_clipboard_text(fmt::format("Computer\\HKEY_CURRENT_USER\\{}", bt::setup::get_browser_registration_reg_path()));
-                        w::notify_info("Registry path copied to clipboard.");
-                    }
-                    //if(w::mi("Crash now!")) {
-                    //    w::notify_info("Crashing...");
-                    //    int* crash = nullptr;
-                    //    *crash = 0;  // This will crash immediately
-                    //}
-                }
                 if(w::mi("Re-check health", true, ICON_MD_MEDICAL_SERVICES)) {
-                    check_health();
-                    w::notify_info("Health check finished");
+                    check_health(true);
+                    w::toast(emphasis::info, "Health check finished");
                 }
                 w::sep("Discovery");
                 if(w::mi("Rediscover", true, ICON_MD_REFRESH)) {
-                    rediscover_browsers();
+                    exec_rediscover = true;
                 }
-                w::small_checkbox("Discover classic Firefox profiles", g_config.discover_classic_firefox_profiles);
-                w::small_checkbox("Discover Firefox containers", g_config.discover_firefox_containers);
-
+                //w::small_checkbox("Discover classic Firefox profiles", g_state.discover_classic_gecko_profiles);
+                //w::small_checkbox("Discover Firefox containers", g_state.discover_gecko_containers);
             }
 
             if(w::menu m{"General"}; m) {
-                w::small_checkbox("Write clicks to hit_log.csv", g_config.log_rule_hits);
+                w::small_checkbox("Log to clicks.csv", g_state.log_rule_hits);
 
                 if(w::menu m_toast{"Toast", true, ICON_MD_NOTIFICATIONS}; m_toast) {
-                    w::small_checkbox("Show on link open", g_config.toast_on_open);
-                    w::slider(g_config.toast_visible_secs, 0, 30, "stays visible (seconds)");
-                    w::slider(g_config.toast_border_width, 0, 6, "border width");
+                    w::small_checkbox("Enabled", g_state.toast.enabled);
+                    w::slider(g_state.toast.visible_seconds, 0, 30, "stays visible (seconds)");
+                    w::slider(g_state.toast.border_width, 0, 6, "border width");
+                    w::slider(g_state.toast.opacity, 50, 255, "window opacity");
+                    w::slider(g_state.toast.anim_duration, 0.1f, 5.0f, "animation duration", 0.1f);
                 }
 
                 w::mi_themes([this](const string& theme_id) {
                     app->set_theme(theme_id);
-                    g_config.theme_id = theme_id;
+                    g_state.ui_theme = theme_id;
                 });
             }
 
             if(w::menu m{"Picker"}; m) {
-                w::small_checkbox("Close on focus loss", g_config.picker_close_on_focus_loss);
-                w::small_checkbox("Always on top", g_config.picker_always_on_top);
+                w::small_checkbox("Close on focus loss", g_state.picker.close_on_focus_loss);
+                w::small_checkbox("Always on top", g_state.picker.always_on_top);
+                w::small_checkbox("Show on no rule", g_state.picker.invoke.on_no_rule);
 
-                w::sep("Manual invocation");
-                w::small_checkbox("Ctrl + Shift + Left Click", g_config.picker_on_key_cs);
-                w::small_checkbox("Ctrl + Alt    + Left Click", g_config.picker_on_key_ca);
-                w::small_checkbox("Alt  + Shift + Left Click", g_config.picker_on_key_as);
-                w::small_checkbox("CAPS LOCKS", g_config.picker_on_key_cl);
-
-                w::sep("Automatic invocation");
-                w::small_checkbox("Always", g_config.picker_always);
-                if(!g_config.picker_always) {
-                    w::small_checkbox("On conflict", g_config.picker_on_conflict);
-                    w::small_checkbox("On no rule", g_config.picker_on_no_rule);
-                }
+                string sep_title = ICON_MD_KEYBOARD " Keyboard";
+                if(picker_app::is_hotkey_down(false)) sep_title += " " ICON_MD_CHECK;
+                w::sep(sep_title);
+                w::small_checkbox("Ctrl + Shift + Left Click", g_state.picker.invoke.on_key_control_shift);
+                w::small_checkbox("Ctrl + Alt    + Left Click", g_state.picker.invoke.on_key_control_alt);
+                w::small_checkbox("Alt  + Shift + Left Click", g_state.picker.invoke.on_key_alt_shift);
+                w::small_checkbox("CAPS LOCKS", g_state.picker.invoke.on_key_caps_locks);
             }
 
-            if(w::menu m{"Pipeline"}; m) {
-                if(w::small_checkbox("Unwrap Office 365 links", g_config.pipeline_unwrap_o365)) {
+            if(w::menu m{"Transforms"}; m) {
+                if(w::small_checkbox("Unwrap Office 365 links", g_state.transforms.unwrap_o365)) {
                     g_pipeline.load();
                 }
-                if(w::small_checkbox("Unshorten links", g_config.pipeline_unshorten)) {
+                if(w::small_checkbox("Unshorten links", g_state.transforms.unshorten)) {
                     g_pipeline.load();
                 }
-                if(w::small_checkbox("Substitute substrings", g_config.pipeline_substitute)) {
+                if(w::small_checkbox("ClearURLs", g_state.transforms.clearurls)) {
                     g_pipeline.load();
                 }
-                if(w::small_checkbox("Scripting", g_config.pipeline_script)) {
+                if(w::small_checkbox("Substitute substrings", g_state.transforms.substitute)) {
                     g_pipeline.load();
                 }
-                w::sep();
-                if(w::mi("Substitutions...", true, ICON_MD_FIND_REPLACE)) {
-                    show_subs = !show_subs;
+                if(g_state.transforms.substitute) {
+                    if(w::mi("Substitutions...", true, ICON_MD_FIND_REPLACE)) {
+                        show_subs = !show_subs;
+                    }
+                }
+                if(w::small_checkbox("Scripting", g_state.transforms.scripting)) {
+                    g_pipeline.load();
                 }
             }
 
@@ -314,10 +257,16 @@ namespace bt::ui {
                 refresh_sys_info();
                 w::sep(ICON_MD_MONITOR " system info");
                 {
-                    float offset = 100 * app->scale;
-                    w::label("FPS"); w::sl(offset); w::label(si_fps);
-                    w::label("Scale"); w::sl(offset); w::label(si_scale);
-                    w::label("DPI"); w::sl(offset); w::label(si_dpi);
+                    float offset = 100 * w::scale;
+                    w::lbl("FPS");
+                    w::sl(offset);
+                    w::lbl(si_fps);
+                    w::lbl("Scale");
+                    w::sl(offset);
+                    w::lbl(si_scale);
+                    w::lbl("DPI");
+                    w::sl(offset);
+                    w::lbl(si_dpi);
                 }
             }
         }
@@ -325,45 +274,51 @@ namespace bt::ui {
 
     void config_app::startup_health_warning() {
         if(health_failed > 0) {
+            const string title = "Health warning";
 
-            string title = "Health warning";
-
-            if (!startup_health_opened) {
+            if(!startup_health_opened) {
                 ImGui::OpenPopup(title.c_str());
                 startup_health_opened = true;
             }
 
             ImVec2 center = ImGui::GetMainViewport()->GetCenter();
             ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-            if (ImGui::BeginPopupModal(title.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-                string msg = fmt::format(
+            if(ImGui::BeginPopupModal(title.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+                string msg = format(
                     "There are {} issues preventing " APP_SHORT_NAME " from working properly.", health_failed);
 
-                if (w::button("Close", w::emphasis::error)) {
+                if(w::button("Close", emphasis::error)) {
                     ImGui::CloseCurrentPopup();
                     startup_health_warned = true;
                 }
 
                 ImGui::EndPopup();
             }
-        }
-        else {
+        } else {
             startup_health_warned = true;
         }
     }
 
     void config_app::render_subs_window() {
-        w::guard gw{wnd_subs};
+        w::wnd wsubs{
+            "Substitutions", {
+                .open_ptr = &show_subs,
+                .size = {600, 300},
+                .size_cond = act_condition::once,
+                .border = 1
+            }
+        };
 
         bool recompute{false};
 
-        if(w::button(ICON_MD_ADD " add", w::emphasis::primary)) {
-            g_config.pipeline_substitutions.push_back("");
+        if(w::button(ICON_MD_ADD " add", emphasis::primary)) {
+            g_state.transforms.substitutions.push_back({});
             g_pipeline.load();
             recompute = true;
         }
 
-        w::sl(); ww::help_link("url-proc.html#substitutions");
+        w::sl();
+        ww::help_link("#substitutions");
 
         // testing stuff
         w::sep("Test");
@@ -374,50 +329,49 @@ namespace bt::ui {
 
         w::sep("Substitutions");
         // scrollable container of subs
-        w::container scr{"scr"};
-        scr.border();
         {
-            w::guard g{scr};
-            
-            for(int i = 0; i < g_config.pipeline_substitutions.size(); i++) {
+            w::div subs_div{"subs_div"};
+
+            for(int i = 0; i < g_state.transforms.substitutions.size(); i++) {
                 if(i > 0) w::sep();
                 string suffix = "##" + to_string(i);
 
                 auto replacer = g_pipeline.get_replacer_step(i);
 
-                float pad = 100.0f * app->scale + 10 * app->scale;
-                float iw = 250.0f * app->scale;
+                float pad = 100.0f * w::scale + 10 * w::scale;
+                float iw = 250.0f * w::scale;
 
                 w::combo("##kind" + suffix,
-                    replacer_kinds,
-                    (unsigned int&)replacer->kind,
-                    100);
+                         replacer_kinds,
+                         (unsigned int&) replacer->kind,
+                         100);
 
                 w::sl(pad);
                 if(w::input(replacer->find, "find" + suffix, true, iw)) recompute = true;
 
                 // "delete" button to the right
-                w::sl(pad + iw + 70 * app->scale);
-                if(w::button(ICON_MD_DELETE + suffix, w::emphasis::error)) {
-                    g_config.pipeline_substitutions.erase(g_config.pipeline_substitutions.begin() + i);
+                w::sl(pad + iw + 70 * w::scale);
+                if(w::button(ICON_MD_DELETE + suffix, emphasis::error)) {
+                    g_state.transforms.substitutions.erase(g_state.transforms.substitutions.begin() + i);
                     g_pipeline.load();
                     recompute = true;
                     break;
                 }
 
-                w::label(""); w::sl(pad);
+                w::lbl("");
+                w::sl(pad);
                 if(w::input(replacer->replace, "replace" + suffix, true, iw)) recompute = true;
             }
         }
 
         if(recompute) {
-
             // sync state back to config
-            g_config.pipeline_substitutions.clear();
-            for(auto& r : g_pipeline.get_steps()) {
+            g_state.transforms.substitutions.clear();
+            for(auto& r: g_pipeline.get_steps()) {
                 if(r->type == url_pipeline_step_type::find_replace) {
-                    auto rr = std::static_pointer_cast<bt::pipeline::replacer>(r);
-                    g_config.pipeline_substitutions.push_back(rr->serialise());
+                    auto rr = std::static_pointer_cast<pipeline::replacer>(r);
+                    g_state.transforms.substitutions.emplace_back(string{magic_enum::enum_name(rr->kind)}, rr->find,
+                                                                  rr->replace);
                 }
             }
 
@@ -427,110 +381,172 @@ namespace bt::ui {
             g_pipeline.process(url_subs_up);
             recompute = false;
         }
-
     }
 
     void config_app::render_scripting_window() {
-        w::guard gw{wnd_scripting};
+        w::wnd w{
+            strings::ScriptEditor, {
+                .open_ptr = &show_scripting,
+                .size = {800, 600},
+                .size_cond = act_condition::once,
+                .border = 1
+            }
+        };
 
         {
-            w::guard g{w_script_top_panel};
-
             if(!script_initialised) {
                 script_editor.set_text(g_script.get_code());
                 script_initialised = true;
             }
 
-            if(!g_script.get_error().empty()) {
-                w::container c{"err", 0, 0};
-                c.border().auto_size_y();
-                w::guard g{c};
-                w::label(g_script.get_error(), w::emphasis::error);
+            bool do_run = false;
+            bool do_save = false;
+            string code_append;
+
+            // toolbar
+            if(w::div tb_div{"tb_div", {.auto_resize_y = true}}; tb_div) {
+                do_save = w::button(ICON_MD_SAVE);
+                w::tt("save to disk");
+
+                w::sl();
+                w::lbl("|", {.emp = emphasis::disabled});
+
+                w::sl();
+                if(w::button(ICON_MD_RULE)) {
+                    code_append = strings::LuaScriptNewRule;
+                }
+                w::tt("Insert new rule template");
+                w::sl();
+                if(w::button(ICON_MD_DIRECTIONS_RUN)) {
+                    code_append = strings::LuaScriptNewPipeline;
+                }
+                w::tt("Insert new pipeline template");
+
+                w::sl();
+                w::lbl("|", {.emp = emphasis::disabled});
+
+                w::sl();
+                w::combo("##fn", g_script.bt_function_names, script_fn_selected, 250);
+                w::tt("function to execute");
+
+                w::sl();
+                do_run = w::button(ICON_MD_PLAY_ARROW, emphasis::primary);
+                w::tt("run function");
+
+                w::sl();
+                ww::help_link("#scripting");
             }
 
-            w::combo("##fn", g_script.bt_function_names, script_fn_selected, 250);
+            if(!code_append.empty()) {
+                string new_code = script_editor.get_text() + "\n\n" + code_append;
+                script_editor.set_text(new_code);
+                do_save = true;
+            }
+
             string func_name = g_script.bt_function_names.empty() ? "" : g_script.bt_function_names[script_fn_selected];
             bool is_ppl = func_name.starts_with(LuaPipelinePrefix);
-            w::tt("function to execute");
-
-            w::sl();
-            bool do_run = w::button(ICON_MD_PLAY_ARROW, w::emphasis::primary);
-            w::tt("save and run");
-            w::sl();
-            bool do_save = w::button(ICON_MD_SAVE " save");
-            w::tt("save only");
-            w::sl();
-            w::hyperlink("?", "https://www.aloneguid.uk/projects/bt/#scripting");
 
             if(do_run || do_save) {
                 g_script.set_code(script_editor.get_text());
                 g_pipeline.load();
-                script_terminal += "Code saved.\n";
 
                 if(do_run && g_script.get_error().empty()) {
                     // test it
-                    script_terminal += fmt::format("{}\nExecuting '{}'...\n", datetime::to_iso_8601(), func_name);
+                    script_show_terminal = true;
+                    script_terminal.clear();
 
                     click_payload up;
-                    up.url = g_config.pv_last_url;
-                    up.window_title = g_config.pv_last_wt;
-                    up.process_name = g_config.pv_last_pn;
+                    up.url = g_state.pipevis.url;
+                    up.window_title = g_state.pipevis.window_title;
+                    up.process_name = g_state.pipevis.process_name;
 
                     if(is_ppl) {
+                        script_terminal = format(
+                            "invoking pipeline for:\n  url: [{}]\n  window title: [{}]\n  process name: [{}]\n\n",
+                            up.url,
+                            up.window_title,
+                            up.process_name);
                         string out_url = g_script.call_ppl(up, func_name);
                         script_terminal += g_script.print_buffer;
-                        script_terminal += fmt::format("result: {}\n------------\n", out_url);
+                        script_terminal += format("URL transformed to:\n  [{}]\n", out_url);
                     } else {
-
+                        script_terminal = format(
+                            "invoking rule match for:\n  url: [{}]\n  window title: [{}]\n  process name: [{}]\n\n",
+                            up.url,
+                            up.window_title,
+                            up.process_name);
                         g_pipeline.process(up);
-                        if(up.url != g_config.pv_last_url) {
-                            script_terminal += fmt::format("pipeline changed URL to '{}'\n", up.url);
+                        if(up.url != g_state.pipevis.url) {
+                            script_terminal += format("pipeline changed URL to [{}]\n", up.url);
                         }
 
                         g_script.print_buffer.clear();
                         bool matched = g_script.call_rule(up, func_name);
                         script_terminal += g_script.print_buffer;
 
-                        script_terminal += fmt::format("rule match: {}\n------------\n", matched);
+                        script_terminal += format("rule matched: {}\n", matched);
                     }
                 }
             }
 
             // test input
-            if(!func_name.empty()) {
-                w::input(g_config.pv_last_url, ICON_MD_LINK " URL", true);
+            if(!func_name.empty() && w::accordion("Test data")) {
+                w::input(g_state.pipevis.url, ICON_MD_LINK " URL", true);
                 if(!is_ppl) {
-                    w::input(g_config.pv_last_wt, ICON_MD_WINDOW " window", true);
-                    w::input(g_config.pv_last_pn, ICON_MD_MEMORY " process", true);
+                    w::input(g_state.pipevis.window_title, ICON_MD_WINDOW " window", true);
+                    w::input(g_state.pipevis.process_name, ICON_MD_MEMORY " process", true);
                 }
+            }
+
+            if(!g_script.get_error().empty()) {
+                w::div err_div{"err_div", {.auto_resize_y = true}};
+                w::lbl(g_script.get_error(), {.emp = emphasis::error});
             }
 
             script_editor.render();
         }
 
-        w::sep("Terminal");
-        {
-            if(w::button(ICON_MD_CLEAR_ALL, w::emphasis::error)) {
-                script_terminal.clear();
+        if(script_show_terminal) {
+            w::wnd wt{
+                "Terminal", {
+                    .open_ptr = &script_show_terminal,
+                    .size = {800, 400},
+                    .size_cond = act_condition::once
+                }
+            };
+
+            // toolbar
+            if(w::div tb_div{"tb_div", {.auto_resize_y = true}}; tb_div) {
+                w::tt("clear");
+                w::sl();
+                w::icon_checkbox(ICON_MD_ARROW_DOWNWARD, script_terminal_autoscroll);
+                w::tt("auto-scroll");
             }
-            w::tt("clear");
-            w::sl();
-            w::icon_checkbox(ICON_MD_ARROW_DOWNWARD, script_terminal_autoscroll);
-            w::tt("auto-scroll");
-            w::input_ml("##script_terminal", script_terminal, -FLT_MIN, script_terminal_autoscroll);
+
+            // terminal itself
+            static w::code_editor term{w::code_editor::language::none, false, false};
+            term.set_text(script_terminal);
+            term.render();
         }
     }
 
     void config_app::render_pipe_visualiser_window() {
-        w::guard gw{wnd_pv};
+        w::wnd w{
+            strings::PipelineDebugger, {
+                .open_ptr = &pv_show,
+                .size = {800, 500},
+                .size_cond = act_condition::once,
+                .border = 1
+            }
+        };
 
-        bool i0 = w::input(g_config.pv_last_url, ICON_MD_LINK " URL");
-        bool i1 = w::input(g_config.pv_last_wt, ICON_MD_WINDOW " window", true, 300.0f * app->scale);
+        bool i0 = w::input(g_state.pipevis.url, ICON_MD_LINK " URL");
+        bool i1 = w::input(g_state.pipevis.window_title, ICON_MD_WINDOW " window", true, 300.0f * w::scale);
         w::sl();
-        bool i2 = w::input(g_config.pv_last_pn, ICON_MD_MEMORY " process", true, 150.0f * app->scale);
+        bool i2 = w::input(g_state.pipevis.process_name, ICON_MD_MEMORY " process", true, 150.0f * w::scale);
 
-        if(w::button(ICON_MD_CLEAR_ALL " clear", w::emphasis::error)) {
-            g_config.pv_last_url = g_config.pv_last_wt = g_config.pv_last_pn = "";
+        if(w::button(ICON_MD_CLEAR_ALL " clear", emphasis::error)) {
+            g_state.pipevis.url = g_state.pipevis.window_title = g_state.pipevis.process_name = "";
         }
 
         w::sl();
@@ -542,11 +558,10 @@ namespace bt::ui {
 
         if(pv_pipeline_steps.empty() || refresh || i0 || i1 || i2) {
             pv_cp.clear();
-            pv_cp.url = g_config.pv_last_url;
-            pv_cp.window_title = g_config.pv_last_wt;
-            pv_cp.process_name = g_config.pv_last_pn;
+            pv_cp.url = g_state.pipevis.url;
+            pv_cp.window_title = g_state.pipevis.window_title;
+            pv_cp.process_name = g_state.pipevis.process_name;
             pv_pipeline_steps = g_pipeline.process_debug(pv_cp);
-
         }
 
         // do it continuously
@@ -555,9 +570,9 @@ namespace bt::ui {
         if(w::table pv{"pv", {"Key", "Value"}, .0f, .0f, true}; pv) {
             // input row
             pv.begin_row();
-            w::label("URL");
+            w::lbl("URL");
             pv.next_column();
-            w::label(g_config.pv_last_url);
+            w::lbl(g_state.pipevis.url);
 
             // pipeline steps
             if(!pv_pipeline_steps.empty()) {
@@ -565,24 +580,26 @@ namespace bt::ui {
                 {
                     w::tree_node node_pipeline{"Pipeline", true, false, true};
                     pv.next_column();
-                    w::label(" ");
+                    w::lbl(" ");
                     if(node_pipeline) {
-                        for(auto& s : pv_pipeline_steps) {
+                        int i = 0;
+                        for(auto& s: pv_pipeline_steps) {
                             pv.begin_row();
+                            w::id_frame idf{i++};
                             string text = url_pipeline_step::to_string(s.step->type);
                             {
                                 w::tree_node step_node{text, true, true, true};
                                 pv.next_column();
                                 if(s.before.url == s.after.url) {
-                                    w::label(ICON_MD_BRIGHTNESS_1);
+                                    w::lbl(ICON_MD_BRIGHTNESS_1);
                                     w::tt("no change");
                                 } else {
-                                    w::label(ICON_MD_ADJUST, w::emphasis::primary);
+                                    w::lbl(ICON_MD_ADJUST, {.emp = emphasis::primary});
                                     w::tt("URL was modified");
                                 }
                                 w::sl();
-                                w::label(s.after.url);
-                            }   // step_node
+                                w::lbl(s.after.url);
+                            } // step_node
                         }
                     }
                 } // node_pipeline
@@ -591,37 +608,41 @@ namespace bt::ui {
             // browsers
             pv.begin_row();
             if(w::tree_node node_browsers{"Browsers", true, false, true}; node_browsers) {
-                for(auto b : g_config.browsers) {
-                    if(pv_only_matching && !b->ui_test_url_matches) continue;
+                int fid = 0;
+                for(auto& b: g_state.browsers) {
+                    w::id_frame idf{fid++};
+                    if(pv_only_matching && !b.ui_test_url_matches) continue;
 
                     pv.begin_row();
-                    auto emp = b->ui_test_url_matches ? w::emphasis::primary : w::emphasis::none;
-                    if(w::tree_node node_browser{b->name, true, false, true, emp}; node_browser) {
-                        for(auto i : b->instances) {
-                            if(pv_only_matching && !i->ui_test_url_matches) continue;
+                    auto emp = b.ui_test_url_matches ? emphasis::primary : emphasis::none;
+                    if(w::tree_node node_browser{b.name, true, false, true, emp}; node_browser) {
+                        for(auto& p: b.profiles) {
+                            w::id_frame idf{fid++};
+                            if(pv_only_matching && !p.ui_test_url_matches) continue;
 
                             pv.begin_row();
-                            auto emp = i->ui_test_url_matches ? w::emphasis::primary : w::emphasis::none;
-                            w::tree_node node_profile(i->name, true, false, true, emp);
+                            auto emp = p.ui_test_url_matches ? emphasis::primary : emphasis::none;
+                            w::tree_node node_profile(p.name, true, false, true, emp);
                             pv.next_column();
-                            if(i->rules.empty()) {
-                                w::label("no rules", 0, false);
+                            if(p.rules.empty()) {
+                                w::lbl("no rules", {.emp = emphasis::disabled});
                             } else {
-                                w::label(fmt::format("{} rule(s)", i->rules.size()), 0, false);
+                                w::lbl(format("{} rule(s)", p.rules.size()), {.emp = emphasis::disabled});
                             }
 
                             // rules
                             if(node_profile) {
                                 int idx = 0;
-                                for(auto r : i->rules) {
-                                    if(pv_only_matching && !r->ui_test_url_matches) continue;
+                                for(auto r: p.rules) {
+                                    if(pv_only_matching && !r.ui_test_url_matches) continue;
                                     pv.begin_row();
-                                    auto emp = r->ui_test_url_matches ? w::emphasis::primary : w::emphasis::none;
+                                    auto emp = r.ui_test_url_matches ? emphasis::primary : emphasis::none;
                                     w::tree_node node_rule{
-                                        fmt::format("{}##{}", r->get_type_string(), idx++),
-                                        false, true, true, emp};
+                                        format("{}##{}", r.get_type_string(), idx++),
+                                        false, true, true, emp
+                                    };
                                     pv.next_column();
-                                    w::label(r->to_string(false), emp);
+                                    w::lbl(r.to_string(false), {.emp = emp});
                                 }
                             }
                         }
@@ -631,80 +652,82 @@ namespace bt::ui {
         }
 
 
-            //    for(auto b : g_config.browsers) {
-            //        if(pv_only_matching && !b->ui_test_url_matches) continue;
-            //        ImGui::TableNextRow();
-            //        ImGui::TableSetColumnIndex(0);
-            //        {
-            //        w::tree_node b_node(b->name, true, false, true, b->ui_test_url_matches ? w::emphasis::primary : w::emphasis::none);
-            //        ImGui::TableSetColumnIndex(1);
-            //        ImGui::TextDisabled(" ");
-            //        if(b_node) {
-            //            for(auto i : b->instances) {
-            //                if(pv_only_matching && !i->ui_test_url_matches) continue;
-            //                ImGui::TableNextRow();
-            //                ImGui::TableSetColumnIndex(0);
-            //                auto emp = i->ui_test_url_matches ? w::emphasis::primary : w::emphasis::none;
-            //                bool i_open = w::tree_node(i->name, true, false, true, emp);
-            //                ImGui::TableSetColumnIndex(1);
+        //    for(auto b : g_config.browsers) {
+        //        if(pv_only_matching && !b->ui_test_url_matches) continue;
+        //        ImGui::TableNextRow();
+        //        ImGui::TableSetColumnIndex(0);
+        //        {
+        //        w::tree_node b_node(b->name, true, false, true, b->ui_test_url_matches ? emphasis::primary : emphasis::none);
+        //        ImGui::TableSetColumnIndex(1);
+        //        ImGui::TextDisabled(" ");
+        //        if(b_node) {
+        //            for(auto i : b->profiles) {
+        //                if(pv_only_matching && !i->ui_test_url_matches) continue;
+        //                ImGui::TableNextRow();
+        //                ImGui::TableSetColumnIndex(0);
+        //                auto emp = i->ui_test_url_matches ? emphasis::primary : emphasis::none;
+        //                bool i_open = w::tree_node(i->name, true, false, true, emp);
+        //                ImGui::TableSetColumnIndex(1);
 
-            //                if(i->rules.empty()) {
-            //                    w::label("no rules", 0, false);
-            //                } else {
-            //                    w::label(fmt::format("{} rule(s)", i->rules.size()), 0, false);
-            //                }
+        //                if(i->rules.empty()) {
+        //                    w::lbl("no rules", 0, false);
+        //                } else {
+        //                    w::lbl(format("{} rule(s)", i->rules.size()), 0, false);
+        //                }
 
-            //                if(i_open) {
+        //                if(i_open) {
 
-            //                    // rules
-            //                    int idx = 0;
-            //                    for(auto r : i->rules) {
-            //                        if(pv_only_matching && !r->ui_test_url_matches) continue;
-            //                        ImGui::TableNextRow();
-            //                        ImGui::TableSetColumnIndex(0);
-            //                        auto emp = r->ui_test_url_matches ? w::emphasis::primary : w::emphasis::none;
-            //                        w::tree_node(
-            //                            fmt::format("{}##{}", r->get_type_string(), idx++),
-            //                            false, true, true, emp);
-            //                        ImGui::TableSetColumnIndex(1);
-            //                        w::label(r->to_string(false), emp);
-            //                    }
-            //                }
-            //            }
+        //                    // rules
+        //                    int idx = 0;
+        //                    for(auto r : i->rules) {
+        //                        if(pv_only_matching && !r->ui_test_url_matches) continue;
+        //                        ImGui::TableNextRow();
+        //                        ImGui::TableSetColumnIndex(0);
+        //                        auto emp = r->ui_test_url_matches ? emphasis::primary : emphasis::none;
+        //                        w::tree_node(
+        //                            format("{}##{}", r->get_type_string(), idx++),
+        //                            false, true, true, emp);
+        //                        ImGui::TableSetColumnIndex(1);
+        //                        w::lbl(r->to_string(false), emp);
+        //                    }
+        //                }
+        //            }
 
-            //            ImGui::TreePop();
-            //        }
-            //        }
-            //    }
+        //            ImGui::TreePop();
+        //        }
+        //        }
+        //    }
     }
-    
+
     void config_app::render_status_bar() {
         w::status_bar sb;
-
-        bool is_odd;
-        {
-            health_blink_time += ImGui::GetIO().DeltaTime;
-            is_odd = health_blink_time < .3f;
-            if(health_blink_time >= 1.0f) health_blink_time = 0;
-        }
+        w::lbl("");
 
         bool recheck{false};
         int i = 0;
-        for(system_check& hc : health_checks) {
+        for(system_check& hc: health_checks) {
             w::sl();
             w::id_frame idf{i++};
 
             if(hc.is_ok) {
-                w::label(ICON_MD_CHECK, w::emphasis::primary);
+                w::lbl(ICON_MD_CHECK, {.emp = emphasis::primary});
                 w::tt(hc.name);
             } else {
-                if(w::button("issue", is_odd ? w::emphasis::error : w::emphasis::none, true, true)) {
+                w::spinner(spinner_type::rotated_heart, {.emp = emphasis::error, .thickness = 5.0f, .speed = 5.0f});
+                if(w::is_hovered()) {
+                    w::mouse_cursor(w::mouse_cursor_type::hand);
+                    if(w::rich_tt rt; rt) {
+                        w::lbl(hc.name, {.emp = emphasis::primary, .font_w = font_weight::bold});
+                        w::lbl(hc.description, {.emp = emphasis::secondary});
+                        w::sep();
+                        w::lbl(hc.error_message, {.emp = emphasis::error});
+                        w::lbl(format("click to {}", hc.fix_description));
+                    }
+                }
+                if(w::is_leftclicked()) {
                     hc.fix();
                     recheck = true;
                 }
-                if(w::is_hovered()) w::mouse_cursor(w::mouse_cursor_type::hand);
-                w::tt(fmt::format("{}\n{}\n{}\n\nPress here to {}.",
-                    hc.name, hc.description, hc.error_message, hc.fix_description));
             }
         }
         if(recheck) {
@@ -713,227 +736,276 @@ namespace bt::ui {
 
         size_t ipc{0};
         size_t irc{0};
-        for(const auto& b : g_config.browsers) {
-            ipc += b->instances.size();
-            for(const auto& i : b->instances) {
-                irc += i->rules.size();
+        for(const auto& b: g_state.browsers) {
+            ipc += b.profiles.size();
+            for(const auto& profile: b.profiles) {
+                irc += profile.rules.size();
             }
         }
 
-        w::sl();
-        w::label("|", 0, false);
-        w::sl();
-        w::label(fmt::format("{} {}", ICON_MD_WEB, g_config.browsers.size()), 0, false);
+        w::slh();
+        w::lbl(format("{} {}", ICON_MD_WEB, g_state.browsers.size()), {.emp = emphasis::disabled});
         w::tt("Browser count");
 
         w::sl();
-        w::label(fmt::format("{} {}", ICON_MD_PERSON, ipc), 0, false);
+        w::lbl(format("{} {}", ICON_MD_PERSON, ipc), {.emp = emphasis::disabled});
         w::tt("Profile count");
 
         w::sl();
-        w::label(fmt::format("{} {}", ICON_MD_RULE, irc), 0, false);
+        w::lbl(format("{} {}", ICON_MD_RULE, irc), {.emp = emphasis::disabled});
         w::tt("Configured rule count");
 
-        w::sl();
-        w::label("|", 0, false);
+        w::slh();
 
-        w::sl();
-        w::label(ICON_MD_COFFEE, 0, false);
-        w::tt("Support this app, buy me a coffee!");
-        if(w::is_hovered()) {
-            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        static bool donate_hovered{false};
+        {
+            w::group g;
+            w::lbl(ICON_MD_COFFEE, {.emp = emphasis::disabled});
+            if(donate_hovered) {
+                w::sl();
+                w::hyperlink("donate");
+            }
+        }
+        donate_hovered = w::is_hovered();
+        if(donate_hovered) {
+            w::mouse_cursor(widgets::mouse_cursor_type::hand);
         }
         if(w::is_leftclicked()) {
-            url_opener::open(APP_BUYMEACOFFEE_URL);
-        };
+            url_opener::open(APP_DONATE_URL);
+        }
 
-        if(!g_config.browsers.empty()) {
-            w::sl(); w::label("|", 0, false);
-            const auto dbr = browser::get_default(g_config.browsers, g_config.default_profile_long_id);
-            w::sl(); w::label(ICON_MD_LAPTOP, 0, false);
-            w::sl(); w::label(dbr->b->name, 0, false);
-            w::tt("Default browser");
+        if(!g_state.browsers.empty()) {
+            w::slh();
+            optional<profile_selection> sel = browser::get_default(g_state.browsers);
+            if(sel) {
+                w::lbl(ICON_MD_LAPTOP, {.emp = emphasis::disabled});
+                w::sl();
+                w::lbl(sel->b().name, {.emp = emphasis::disabled});
+                w::tt("Default browser");
 
-            if(dbr->b->is_autodiscovered) {
-                w::sl(); w::label("|", 0, false);
-                w::sl(); w::label(ICON_MD_TAB, 0, false);
-                w::sl(); w::label(dbr->name, 0, false);
-                w::tt("Default profile");
+                if(sel->b().engine != browser_engine::generic) {
+                    w::slh();
+                    w::lbl(ICON_MD_TAB, {.emp = emphasis::disabled});
+                    w::sl();
+                    w::lbl(sel->p().name, {.emp = emphasis::disabled});
+                    w::tt("Default profile");
+                }
             }
         }
     }
 
     void config_app::render_no_browsers() {
         for(int i = 0; i < 5; i++)
-            w::label("");
+            w::lbl("");
 
-        w::label(string(90, ' ')); w::sl();
-        w::label("Currently there are no browsers registered.", w::emphasis::primary);
+        w::lbl("Currently there are no browsers registered.",
+               {.emp = emphasis::primary, .center_x = true, .font_size = 5});
+        w::spc();
+        w::lbl("Press the button below to scan your system for installed browsers.",
+               {.emp = emphasis::none, .center_x = true});
 
-        w::label(string(70, ' ')); w::sl();
-        w::label("Press the button below to scan your system for installed browsers.");
-        w::label("");
-        w::label(string(100, ' ')); w::sl();
-        if(w::button("discover system browsers", w::emphasis::error)) {
-            rediscover_browsers();
+        string label = ICON_MD_REFRESH "discover system browsers";
+        float button_width = 300 * w::scale;
+        auto cur = w::cur_get();
+        cur.x += w::avail_x() / 2 - button_width / 2;
+        w::cur_set(cur);
+
+        w::texter fs{5};
+        if(w::button(label, emphasis::error, true, false, "", button_width)) {
+            exec_rediscover = true;
         }
     }
 
     void config_app::render_browsers() {
-        {
-            w::guard g{w_left_panel};
-
-            if(w::button(ICON_MD_ADD_CIRCLE " Add", w::emphasis::primary)) {
-                add_custom_browser_by_asking();
+        if(w::div l_div{
+            "l_div", {
+                .size = sz{250, 0} * w::scale,
+                .user_resizeable_horizontal = true,
             }
-            w::tt("Add custom browser definition");
-            w::sl();
-            if(w::button(ICON_MD_REFRESH)) {
-                rediscover_browsers();
-            }
-            w::tt("Rediscover system browsers");
-            w::sl();
-            w::icon_checkbox(ICON_MD_VISIBILITY, g_config.show_hidden_browsers);
-            w::tt("Show hidden browsers");
-
-            for(int i = 0; i < g_config.browsers.size(); i++) {
-                auto br = g_config.browsers[i];
-                if(!g_config.show_hidden_browsers && br->is_hidden) {
-                    continue;
+        }; l_div) {
+            if(w::div l_div_tb{
+                "l_div_tb", {
+                    .auto_resize_y = true,
+                    .style_like_widget = true,
                 }
+            }; l_div_tb) {
+                if(w::button(ICON_MD_ADD_CIRCLE " Add", emphasis::primary)) {
+                    add_browser_show = true;
+                }
+                w::tt("Add custom browser definition");
+                w::sl();
+                if(w::button(ICON_MD_REFRESH)) {
+                    exec_rediscover = true;
+                }
+                w::tt("Rediscover system browsers");
+                w::sl();
+                w::icon_checkbox(ICON_MD_VISIBILITY, g_state.show_hidden_browsers);
+                w::tt("Show hidden browsers");
+            }
 
-                render_card(br, i == selected_browser_idx);
+            if(w::div l_div_list{
+                "l_div_list", {
+                    .has_background = false
+                }
+            }; l_div_list) {
+                for(int i = 0; i < g_state.browsers.size(); i++) {
+                    auto& br = g_state.browsers[i];
+                    if(!g_state.show_hidden_browsers && br.is_hidden) {
+                        continue;
+                    }
 
-                // we can now react on click
-                if(w::is_leftclicked()) {
-                    selected_browser_idx = i;
+                    render_card(br, i == selected_browser_idx);
+
+                    // we can now react on click
+                    if(w::is_leftclicked()) {
+                        selected_browser_idx = i;
+                    }
                 }
             }
         }
         w::sl();
         {
-            w::guard g{w_right_panel};
+            if(w::div r_div{"r_div"}; r_div) {
+                if(selected_browser_idx < g_state.browsers.size()) {
+                    if(w::div r_div_tb{
+                        "r_div_tb", {
+                            .auto_resize_y = true,
+                            .style_like_widget = true,
+                        }
+                    }; r_div_tb) {
+                        render_browser_toolbar(g_state.browsers[selected_browser_idx]);
+                    }
 
-            if(selected_browser_idx < g_config.browsers.size()) {
-                render_detail(g_config.browsers[selected_browser_idx]);
+                    if(!g_state.browsers.empty()) {
+                        if(w::div r_div_detail{"r_div_detail"}; r_div_detail) {
+                            render_detail(g_state.browsers[selected_browser_idx]);
+                        }
+                    }
+                }
             }
         }
     }
 
-    std::shared_ptr<bt::browser_instance> config_app::get_selected_browser_instance() {
-        auto browser = g_config.browsers[selected_browser_idx];
-        if(browser->is_autodiscovered) {
-            return browser->instances[selected_profile_idx];
+    browser_profile config_app::get_selected_browser_instance() const {
+        auto& browser = g_state.browsers[selected_browser_idx];
+        if(browser.engine != browser_engine::generic) {
+            return browser.profiles[selected_profile_idx];
         } else {
-            return browser->instances[0];
+            return browser.profiles[0];
         }
     }
 
-    void config_app::render_card(std::shared_ptr<bt::browser> b, bool is_selected) {
+    void config_app::render_card(browser& b, bool is_selected) const {
+        w::draw_splitter dsp;
 
         {
             w::group g{true};
 
-            float padding = 10 * app->scale;
-            float icon_size = 32 * app->scale;
+            float padding = 10 * w::scale;
+            float icon_size = 32 * w::scale;
             float left_pad = icon_size + padding * 2;
 
             // render icon and come back to starting position
             auto pos = w::cur_get();
-            w::cur_set(pos.x + padding, pos.y + padding);
+            w::cur_set({pos.x + padding, pos.y + padding});
 
-            string path = b->get_best_icon_path();
+            string path = b.get_best_icon_path();
             if(app->preload_texture(path, fss::get_full_path(path))) {
-                w::image(*app, path, icon_size, icon_size);
+                w::image(*app, path, sz::square(icon_size));
             } else {
-                w::image(*app, "logo", icon_size, icon_size);
+                w::image(*app, "logo", sz::square(icon_size));
             }
 
             // elements
-            w::cur_set(pos.x + left_pad, pos.y + padding);
-            w::label(b->name);
+            w::cur_set({pos.x + left_pad, pos.y + padding});
+            w::lbl(b.name);
 
             //w::spc();
             auto pos2 = w::cur_get();
-            w::cur_set(pos2.x + left_pad, pos2.y);
+            w::cur_set({pos2.x + left_pad, pos2.y});
             //w::move_pos(left_pad, 0);
 
-            if(b->instances.size() > 0) {
-                if(b->is_autodiscovered) {
-                    w::label(fmt::format("{} {}", ICON_MD_FACE, b->instances.size()), 0, false);
-                    w::tt(str::humanise(b->instances.size(), "profile", "profiles"));
-                    //i_where->is_enabled = false;
+            // management level
+            switch(b.management) {
+                case management_extent::full:
+                    w::lbl(ICON_MD_AUTO_FIX_HIGH);
+                    break;
+                case management_extent::profiles:
+                    w::lbl(ICON_MD_AUTO_FIX_NORMAL);
+                    break;
+                default:
+                    w::lbl(ICON_MD_AUTO_FIX_OFF);
+                    break;
+            }
 
-                    if(b->engine == bt::browser_engine::chromium) {
+            if(b.engine != browser_engine::generic) {
+                w::sl();
+                w::lbl(format("{} {}", ICON_MD_FACE, b.profiles.size()), {.emp = emphasis::disabled});
+
+                switch(b.engine) {
+                    case browser_engine::chromium:
                         w::sl();
                         w::icon_image(*app, "bt_chromium");
-                        w::tt(strings::ChromiumBased);
-                    } else if(b->engine == bt::browser_engine::gecko) {
+                        break;
+                    case browser_engine::gecko:
                         w::sl();
                         w::icon_image(*app, "bt_gecko");
-                        w::tt(strings::GeckoBased);
-                    }
-                } else {
-                    w::label(ICON_MD_SUPPORT_AGENT, 0, false);
-                    w::tt("User-defined");
+                        break;
                 }
-
-                if(b->get_supports_frameless_windows()) {
-                    w::sl();
-                    w::label(ICON_MD_TAB_UNSELECTED, 0, false);
-                    w::tt("Supports frameless windows");
-                }
-
-                if(b->is_hidden) {
-                    w::sl();
-                    w::label(ICON_MD_VISIBILITY_OFF, 0, false);
-                    w::tt("Hidden");
-                }
-
-                if(b->contains_profile_id(g_config.default_profile_long_id)) {
-                    w::sl();
-                    w::label(ICON_MD_FAVORITE, w::emphasis::primary);
-                    w::tt("Default browser");
-                }
-
-            } else {
-                w::label(ICON_MD_FACE, 0, false);
-                w::tt("no profiles");
             }
+
+            if(b.is_hidden) {
+                w::sl();
+                w::lbl(ICON_MD_VISIBILITY_OFF, {.emp = emphasis::disabled});
+                w::tt("Hidden");
+            }
+
+            if(b.supports_frameless_windows()) {
+                w::sl();
+                w::lbl(ICON_MD_TAB_UNSELECTED, {.emp = emphasis::disabled});
+                w::tt("Supports frameless windows");
+            }
+
+            if(b.is_default()) {
+                w::sl();
+                w::lbl(ICON_MD_FAVORITE, {.emp = emphasis::primary});
+                w::tt("Default browser");
+            }
+
 
             w::spc();
             w::cur_set(pos);
         } // group end
 
-#if _DEBUG
-        w::tt(fmt::format("id: {}\ndisco id: {}", b->id, b->instance_id));
-#endif
+        const auto& style = ImGui::GetStyle();
+        const rect item_rect = w::item_rect_get();
+        float ax = w::avail_x();
+        const rect bounding_rect = rect{item_rect.lt(), point{item_rect.x_min + ax, item_rect.y_max}};
 
-        auto item_rect = w::item_rect_get();
-        if(w::is_hovered() || is_selected) {
-            ImDrawList* fdl = ImGui::GetWindowDrawList();
-            auto style = ImGui::GetStyle();
-            fdl->AddRect(item_rect.lt(), item_rect.rb(), w::imcol32(ImGuiCol_Border), style.FrameRounding, 0, style.WindowBorderSize * 2);
+        if(w::is_hovered()) {
+            w::draw_rect(bounding_rect, rgb_colour{ImGuiCol_Border}, style.WindowBorderSize, style.FrameRounding);
+        }
+
+        dsp.swap(); // draw in background
+
+        if(is_selected) {
+            w::draw_rect_filled(bounding_rect, rgb_colour{ImGuiCol_WindowBg}, style.FrameRounding);
         }
     }
 
-    void config_app::render_detail(std::shared_ptr<bt::browser> b) {
-
-        // begin toolbar
-
+    void config_app::render_browser_toolbar(browser& b) {
         // hide/show button rendered as a button due to wrong looks if rendered as a checkbox
-        w::sl();
-        w::icon_checkbox(ICON_MD_VISIBILITY, b->is_hidden, true, "Show in browser list and picker");
+        w::icon_checkbox(ICON_MD_VISIBILITY, b.is_hidden, true, "Show in browser list and picker");
 
-        bool can_move_up = b->id != (*g_config.browsers.begin())->id;
-        bool can_move_down = b->id != (*g_config.browsers.rbegin())->id;
+        bool can_move_up = b != *g_state.browsers.begin();
+        bool can_move_down = b != *g_state.browsers.rbegin();
 
         w::sl();
-        if(w::button(ICON_MD_ARROW_UPWARD, w::emphasis::none, can_move_up)) {
+        if(w::button(ICON_MD_ARROW_UPWARD, emphasis::none, can_move_up)) {
             // move up one position inside g_config.browsers
-            size_t idx = browser::index_of(g_config.browsers, b);
+            size_t idx = browser::index_of(g_state.browsers, b);
             if(idx != string::npos && idx > 0) {
-                std::swap(g_config.browsers[idx], g_config.browsers[idx - 1]);
+                std::swap(g_state.browsers[idx], g_state.browsers[idx - 1]);
                 selected_browser_idx = idx - 1;
                 return;
             }
@@ -941,255 +1013,334 @@ namespace bt::ui {
         w::tt(strings::BrowserMoveUpTooltip);
 
         w::sl();
-        if(w::button(ICON_MD_ARROW_DOWNWARD, w::emphasis::none, can_move_down)) {
-            // move down one position inside g_config.browsers
-            size_t idx = browser::index_of(g_config.browsers, b);
-            if(idx != string::npos && idx < g_config.browsers.size() - 1) {
-                std::swap(g_config.browsers[idx], g_config.browsers[idx + 1]);
+        if(w::button(ICON_MD_ARROW_DOWNWARD, emphasis::none, can_move_down)) {
+            // move down one position inside g_state.browsers
+            size_t idx = browser::index_of(g_state.browsers, b);
+            if(idx != string::npos && idx < g_state.browsers.size() - 1) {
+                std::swap(g_state.browsers[idx], g_state.browsers[idx + 1]);
                 selected_browser_idx = idx + 1;
             }
         }
         w::tt(strings::BrowserMoveDownTooltip);
 
-        if(!b->open_cmd.empty()) {
+        if(b.engine == browser_engine::gecko) {
             w::sl();
-            if(w::button(ICON_MD_FOLDER)) {
-                std::filesystem::path p{b->open_cmd};
-                string path = p.parent_path().string();
-                win32::shell::exec(path, "");
+            if(w::button(ICON_MD_SUPERVISOR_ACCOUNT)) {
+                desktop_shell::open(b.open_cmd, "-P");
             }
-            w::tt(strings::BrowserOpenInstallationFolderTooltip);
+            w::tt("open Firefox Profile Manager (-P flag)");
+
+            w::sl();
+            if(w::button(ICON_MD_SUPERVISED_USER_CIRCLE)) {
+                desktop_shell::open(b.open_cmd, "about:profiles");
+            }
+            w::tt("open Firefox Profile Manager in Firefox itself");
+
+            w::slh(); // ---
+
+            w::icon_checkbox(ICON_MD_ACCOUNT_CIRCLE, b.discover_classic_gecko_profiles,
+                false, "discovery legacy profiles");
+
+            w::sl();
+            w::icon_checkbox(ICON_MD_INVENTORY_2, b.discover_containers,
+                false, "discover containers");
+        } else if(b.engine == browser_engine::chromium) {
+            /*
+            w::sl();
+            if(w::button(ICON_MD_FLAG, "open chromium flags page")) {
+                desktop_shell::open(b.open_cmd, "\"chrome://flags\"");
+            }
+        */
         }
 
-        if(b->is_autodiscovered) {
-            w::sl();
-            if(w::button(ICON_MD_FOLDER_COPY)) {
-                win32::shell::exec(b->data_path, "");
-            }
-            w::tt(strings::BrowserOpenUserDataFolderTooltip);
+        // all the browsers can be deleted except the last one
+        w::slh();
 
-            if(b->engine == bt::browser_engine::gecko) {
-                w::sl();
-                if(w::button(ICON_MD_SUPERVISOR_ACCOUNT)) {
-                    win32::shell::exec(b->open_cmd, "-P");
-                }
-                w::tt("open Firefox Profile Manager (-P flag)");
+        if(w::button(ICON_MD_DELETE, emphasis::error)) {
+            size_t idx = browser::index_of(g_state.browsers, b);
 
-                w::sl();
-                if(w::button(ICON_MD_SUPERVISED_USER_CIRCLE)) {
-                    win32::shell::exec(b->open_cmd, "about:profiles");
-                }
-                w::tt("open Firefox Profile Manager in Firefox itself");
-            }
-        } else {
-            w::sl();
-            if(w::button(ICON_MD_FAVORITE)) {
-                g_config.default_profile_long_id = b->instances[0]->long_id();
-            }
-            w::tt("Make this browser the default one");
+            // erase and save
+            std::erase_if(g_state.browsers, [b](auto i) { return i == b; });
 
-            w::sl();
-            if(w::button(ICON_MD_LAUNCH)) {
-                url_opener::open(b->instances[0], APP_TEST_URL);
-            }
-            w::tt("test by opening a link");
-
-            w::sl();
-            if(w::button(ICON_MD_DELETE " delete", w::emphasis::error)) {
-                size_t idx = browser::index_of(g_config.browsers, b);
-
-                // erase and save
-                std::erase_if(g_config.browsers, [b](auto i) { return i->id == b->id; });
-
-                // if possible, select previous browser
-                if(idx != string::npos) {
-                    idx -= 1;
-                    if(idx >= 0 && idx < g_config.browsers.size()) {
-                        selected_browser_idx = idx;
-                    }
+            // if possible, select previous browser
+            if(idx != string::npos) {
+                idx -= 1;
+                if(idx >= 0 && idx < g_state.browsers.size()) {
+                    selected_browser_idx = idx;
                 }
             }
-            w::tt("Completely deletes this browser, no questions asked");
+        }
+        w::tt("Completely deletes this browser, no questions asked");
+    }
+
+    void config_app::render_detail(browser& b) {
+        // --- browser properties
+
+        if(b.management != management_extent::full) {
+            w::input(b.name, "name");
         }
 
-        // --- toolbar end
+        w::input(b.open_cmd, "cmd", true, 0, b.management == management_extent::full);
+        w::tt("Location of the executable");
+        w::sl();
+        if(w::button(ICON_MD_LAUNCH "##open_install", emphasis::none, true, true, "open")) {
+            std::filesystem::path p{b.open_cmd};
+            string path = p.parent_path().string();
+            desktop_shell::open(path);
+        }
 
+        if(!b.data_path.empty()) {
+            w::input(b.data_path, "data", true, 0, true);
+            w::tt("Location of the data directory");
+
+            w::sl();
+            if(w::button(ICON_MD_LAUNCH "##open_data", emphasis::none, true, true, "open")) {
+                desktop_shell::open(b.data_path);
+            }
+        }
+
+        // --- browser properties end
 
         // --- profiles start
 
-        if(b->is_autodiscovered) {
-            w::tab_bar tabs{b->id, true, true};
+        w::spc();
+
+        if(b.management == bt::management_extent::none) {
+            // single profile, the first one, no tab bar
+            selected_profile_idx = 0;
+            if(!b.profiles.empty()) {
+                render_profile(b, *b.profiles.begin(), 0);
+            }
+        } else {
+            w::tab_bar tabs{"tabs", true, true};
 
             int idx{0};
-            for(shared_ptr<browser_instance> bi : b->instances) {
-
-                if(!g_config.show_hidden_browsers && bi->is_hidden) {
+            for(browser_profile& bi: b.profiles) {
+                w::id_frame idf{idx};
+                if(!g_state.show_hidden_browsers && bi.is_hidden) {
                     idx++;
                     continue;
                 }
 
-
                 string tab_icon;
-                if(bi->is_incognito) {
-                    tab_icon = fmt::format("{} ", ICON_MD_SECURITY);
+                if(bi.is_incognito) {
+                    tab_icon = format("{} ", ICON_MD_SECURITY);
                 }
-                string tab_title = fmt::format(" {}{} ", tab_icon, bi->name);
+                string tab_title = format(" {}{} ", tab_icon, bi.name);
 
                 {
-                    auto t = tabs.next_tab(tab_title, false,
-                        set_selected_profile_idx == -1
-                        ? false
-                        : idx == set_selected_profile_idx);
+                    auto t = tabs.next_tab(tab_title, bi.is_default,
+                                           set_selected_profile_idx == -1
+                                               ? false
+                                               : idx == set_selected_profile_idx);
                     if(t) {
                         selected_profile_idx = idx;
-                        w::spc();
-
-                        // mini toolbar
-
-                        if(bi->long_id() == g_config.default_profile_long_id) {
-                            w::button(ICON_MD_FAVORITE, w::emphasis::none, false);
-                        }
-                        else if(w::button(ICON_MD_FAVORITE, w::emphasis::primary)) {
-                            g_config.default_profile_long_id = bi->long_id();
-                        }
-                        w::tt("Make this browser the default one");
-
-                        // hide/show button rendered as a button due to wrong looks if rendered as a checkbox
-                        w::sl();
-                        w::icon_checkbox(ICON_MD_VISIBILITY, bi->is_hidden, true, "Show in profile list and picker");
-
-                        bool can_move_left = idx != 0;
-                        bool can_move_right = idx != b->instances.size() - 1;
-
-                        w::sl();
-                        if(w::button(ICON_MD_WEST, w::emphasis::none, can_move_left)) {
-                            // move up one position inside b->instances
-                            std::swap(b->instances[idx], b->instances[idx - 1]);
-                            set_selected_profile_idx = idx - 1;
-                            return;
-                        }
-                        w::tt(strings::ProfileMoveUpTooltip);
-
-                        w::sl();
-                        if(w::button(ICON_MD_EAST, w::emphasis::none, can_move_right)) {
-                            // move down one position inside b->instances
-                            std::swap(b->instances[idx], b->instances[idx + 1]);
-                            set_selected_profile_idx = idx + 1;
-                            return;
-                        }
-                        w::tt(strings::ProfileMoveDownTooltip);
-
-                        w::sl();
-                        if(w::button(ICON_MD_LAUNCH)) {
-                            url_opener::open(bi, APP_TEST_URL);
-                        }
-                        w::tt("test by opening a link");
-
-                        if(b->engine == bt::browser_engine::chromium) {
-                            w::sl();
-                            if(w::button(ICON_MD_TAB_UNSELECTED)) {
-                                click_payload up{APP_TEST_URL};
-                                up.app_mode = true;
-                                url_opener::open(bi, up);
-                            }
-                            w::tt(strings::ProfileTestLink);
-                        }
-
-                        if(!b->open_cmd.empty()) {
-                            if(b->engine == bt::browser_engine::gecko) {
-                                if(g_config.discover_firefox_containers) {
-                                    w::sl();
-                                    w::hyperlink("?", "https://www.aloneguid.uk/projects/bt/#mozilla-firefox");
-                                }
-                            }
-                        }
-
-                        // end of mini toolbar
-
-                        render_icon(bi->get_best_icon_path(false), bi->is_incognito, bi->user_icon_path);
-                         
-                        w::sl();
-                        {
-                            w::group g;
-
-                            w::input(bi->b->open_cmd, "cmd", true, 0, true);;
-                            w::tt("Location of the executable");
-
-                            w::input(bi->launch_arg, "arg", true, 0, true);
-                            w::tt("Discovered arguments (read-only)");
-
-                            if(!bi->b->is_msstore()) {
-                                w::input(bi->user_arg, "extra arg");
-                                w::tt("Any extra arguments to pass.\nIf you break it, you fix it ;)");
-                            }
-                        }
-
-                        w::spc();
-                        render_rules(bi);
+                        render_profile(b, bi, idx);
                     }
                 }
                 idx++;
             }
+        }
 
-            set_selected_profile_idx = -1;
-        } else {
-            shared_ptr<browser_instance> bi = b->instances[0];
+        set_selected_profile_idx = -1;
+    }
 
-            render_icon(bi->get_best_icon_path(false), bi->is_incognito, bi->user_icon_path);
+    void config_app::render_profile(browser& b, browser_profile& bi, int idx) {
+        w::spc();
 
+        // mini toolbar
+
+        if(!bi.is_default) {
+            if(w::button(ICON_MD_FAVORITE, emphasis::primary)) {
+                browser::set_default(g_state.browsers, bi);
+            }
+        }
+        w::tt("Set as default profile");
+
+        // hide/show button rendered as a button due to wrong looks if rendered as a checkbox
+        w::sl();
+        w::icon_checkbox(ICON_MD_VISIBILITY, bi.is_hidden, true, "Show in profile list and picker");
+
+        bool can_move_left = idx != 0;
+        bool can_move_right = idx != b.profiles.size() - 1;
+
+        w::sl();
+        if(w::button(ICON_MD_WEST, emphasis::none, can_move_left)) {
+            // move up one position inside b->profiles
+            std::swap(b.profiles[idx], b.profiles[idx - 1]);
+            set_selected_profile_idx = idx - 1;
+            return;
+        }
+        w::tt(strings::ProfileMoveUpTooltip);
+
+        w::sl();
+        if(w::button(ICON_MD_EAST, emphasis::none, can_move_right)) {
+            // move down one position inside b->profiles
+            std::swap(b.profiles[idx], b.profiles[idx + 1]);
+            set_selected_profile_idx = idx + 1;
+            return;
+        }
+        w::tt(strings::ProfileMoveDownTooltip);
+
+        w::sl();
+        if(w::button(ICON_MD_LAUNCH)) {
+            url_opener::open(profile_selection(b, idx), APP_TEST_URL);
+        }
+        w::tt("test by opening a link");
+
+        if(b.supports_frameless_windows()) {
             w::sl();
-            {
-                w::group g;
+            if(w::button(ICON_MD_TAB_UNSELECTED)) {
+                click_payload up{APP_TEST_URL};
+                up.app_mode = true;
+                url_opener::open(profile_selection(b, idx), up);
+            }
+            w::tt(strings::ProfileTestLink);
+        }
 
-                w::input(b->open_cmd, "exe", false);
-                w::tt("Full path to browser executable. The only way to change this is to re-create the browser. Sorry ;)");
+        w::sl();
+        w::icon_checkbox(ICON_MD_PALETTE, bi.use_user_color, false, "set custom highlight color");
 
-                if(w::input(bi->name, fmt::format("name##{}", b->id))) {
-                    b->name = bi->name;
+        if(bi.use_user_color) {
+            w::sl();
+            w::colour("##bi_user_color", bi.user_color);
+            w::tt("highlight color");
+        }
+
+        if(!b.open_cmd.empty()) {
+            if(b.engine == bt::browser_engine::gecko) {
+                if(b.discover_containers) {
+                    w::sl();
+                    ww::help_link("#mozilla-firefox");
                 }
+            }
+        }
 
-                w::input(bi->launch_arg, fmt::format("arg##{}", b->id));
-                w::tt(R"(Argument(s) to pass to the browser.
-It is empty by default and opening url is always passed as an argument.
-If you set this value, it is used as is. Also, 'arg' can contain a
-special keyword - %url% which is replaced by opening url.)");
+        // end of mini toolbar
 
-                w::checkbox("hide user interface", bi->launch_hide_ui);
-                w::tt(R"(When using terminal commands or utilities,
-terminal window will be hidden.)");
+        render_icon(b, bi);
+
+        w::sl();
+        {
+            w::group g;
+
+            if(b.management == bt::management_extent::none) {
+                w::input(bi.launch_arg, "arg");
+                w::tt("Arguments to pass");
+
+                w::checkbox("hide user interface", bi.no_window);
+            } else {
+                w::input(bi.launch_arg, "arg", true, 0, true);
+                w::tt("Discovered arguments (read-only)");
+
+                w::input(bi.user_arg, "extra arg");
+                w::tt("Any extra arguments to pass.\nIf you break it, you fix it ;)");
+            }
+        }
+
+        w::spc();
+        render_rules(b, bi);
+    }
+
+    void config_app::render_add_browser_window() {
+        w::wnd w{
+            "Add browser", {
+                .size = {400, 0},
+                .size_cond = act_condition::once,
+                .resizeable = false
+            }
+        };
+        browser& b = new_browser;
+
+        w::input(b.name, "name");
+        w::tt("display name to show in the browser list");
+
+        w::enum_combo<browser_engine>("engine", b.engine);
+        b.set_management(b.engine);
+
+        w::input(b.open_cmd, "path");
+        w::tt("executable path");
+
+        if(desktop_shell::file_open_dialog_supported()) {
+            w::sl();
+            if(w::button(ICON_MD_MORE_HORIZ "##pick_exe", emphasis::none, true, true, "pick executable")) {
+                string exe_path_selected = desktop_shell::file_open_dialog("Executable", "*.exe");
+                if(!exe_path_selected.empty()) {
+                    b.open_cmd = exe_path_selected;
+#if PLATFORM_WINDOWS
+                    wstring w_product_name = win32::user::get_file_version_info_string(b.open_cmd, "ProductName");
+                    if(!w_product_name.empty()) b.name = str::to_str(w_product_name);
+#endif
+                }
+            }
+        }
+
+        bool needs_data_path = (b.engine == browser_engine::chromium || b.engine == browser_engine::gecko);
+
+        w::input(b.data_path, "data path", needs_data_path);
+        w::tt("path to data folder");
+        if(desktop_shell::directory_open_dialog_supported()) {
+            w::sl();
+            if(w::button(ICON_MD_MORE_HORIZ "##pick_dir", emphasis::none, needs_data_path, true, "pick directory")) {
+                string path = desktop_shell::directory_open_dialog();
+                if(!path.empty()) b.data_path = path;
+            }
+        }
+
+        if(w::button(ICON_MD_ADD_CIRCLE " add", emphasis::primary, true, false, "", 100 * w::scale)) {
+            b.management = b.engine == browser_engine::generic ? management_extent::none : management_extent::profiles;
+
+            // validation
+            b.ui_validation_error.clear();
+            if(b.open_cmd.empty()) {
+                b.ui_validation_error += "- path is required\n";
+            } else if(!std::filesystem::exists(b.open_cmd)) {
+                b.ui_validation_error += "- path does not exist\n";
+            }
+            if(b.name.empty()) {
+                b.ui_validation_error += "- name is required\n";
+            }
+            if(needs_data_path) {
+                if(b.data_path.empty()) {
+                    b.ui_validation_error += "- data path is required\n";
+                } else {
+                    b.profiles.clear();
+                    discovery::discover_managed_profiles(b);
+                    if(b.profiles.size() < 2) {
+                        // there needs to be at least two valid profiles (incognito + at least the default)
+                        b.ui_validation_error += "- invalid data path\n";
+                    }
+                }
             }
 
-            // rules
-            w::spc();
-            render_rules(bi);
+            // final addition
+            if(b.ui_validation_error.empty()) {
+                b.profiles.clear();
+                if(b.management == management_extent::none) {
+                    discovery::discover_other_profiles(b);
+                } else {
+                    discovery::discover_managed_profiles(b);
+                }
+                g_state.browsers.push_back(b);
+                selected_browser_idx = g_state.browsers.size() - 1;
+
+                // reset browser before next operation
+                b = browser{"", ""};
+                add_browser_show = false;
+            }
+        }
+
+        if(!b.ui_validation_error.empty()) {
+            w::sl();
+            w::lbl(ICON_MD_ERROR, {.emp = emphasis::error});
+            w::tt(b.ui_validation_error);
         }
     }
 
-    void config_app::render_icon(const std::string& path_default, bool is_incognito, string& path_override) {
+    void config_app::render_icon(browser& b, browser_profile& p) {
         {
             w::group g;
-            //g
-                //.border(ImGuiCol_Border)
-                //.border_hover(ImGuiCol_ButtonHovered)
-                //.render();
-
-            float box_size = 40 * app->scale;
-
-            if(is_incognito) {
-                if(!path_override.empty() && app->preload_texture(path_override, fss::get_full_path(path_override))) {
-                    w::image_rounded(*app, path_override, box_size - 1, box_size - 1, box_size / 2);
-                } else {
-                    w::image_rounded(*app, "incognito", box_size - 1, box_size - 1, box_size / 2);
-                }
-            } else {
-                string path = path_override.empty() ? path_default : path_override;
-
-                if(!path.empty() && app->preload_texture(path, fss::get_full_path(path))) {
-                    w::image_rounded(*app, path, box_size - 1, box_size - 1, box_size / 2);
-                } else {
-                    ImGui::Dummy(ImVec2(box_size, box_size));
-                }
-            }
+            btw_icon(*app, b, p, icon_overlay_mode::profile_only, 0, 0, 40 * w::scale);
         }
         if(w::is_hovered()) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -1197,200 +1348,78 @@ terminal window will be hidden.)");
         }
 
         if(w::is_leftclicked()) {
-            string icon_path = win32::shell::file_open_dialog("Icon", "*.png;*.ico");
+            string icon_path = desktop_shell::file_open_dialog("Icon", "*.png;*.ico");
             if(!icon_path.empty()) {
-                path_override = icon_path;
+                p.user_icon_path = icon_path;
+                app->preload_texture(icon_path, icon_path);
             }
         }
+
         if(w::is_rightclicked()) {
-            path_override.clear();
+            p.user_icon_path.clear();
+            w::toast(emphasis::info, "Icon reset to default");
         }
     }
 
-    void config_app::render_rules(std::shared_ptr<browser_instance> bi) {
-        //w::label("Rules");
+    void config_app::render_rules(browser& b, browser_profile& bi) {
         w::sep("Rules");
 
-        if(w::button(ICON_MD_ADD " add", w::emphasis::primary)) {
-            bi->add_rule(fmt::format("rule {}", bi->rules.size()));
+        if(w::button(ICON_MD_ADD " add", emphasis::primary)) {
+            bi.add_rule(format("rule {}", bi.rules.size()));
         }
 
         w::sl();
-        if(w::button(ICON_MD_DELETE " clear all", w::emphasis::error)) {
-            bi->rules.clear();
+        if(w::button(ICON_MD_DELETE " clear all", emphasis::error)) {
+            bi.rules.clear();
         }
 
-        w::sl(); ww::help_link("#rules");
+        w::sl();
+        ww::help_link("#rules");
 
         // scrollable area with list of rules
         {
-            w::container c{"rules"};
-            w::guard g{c};
-
-            for(int i = 0; i < bi->rules.size(); i++) {
-                auto rule = bi->rules[i];
-                string si = std::to_string(i);
-
-                // location
-                w::combo(string{"##loc"} + si, 
-                    rule_locations, (unsigned int&)rule->loc, 90);
-
-                // value
-                w::sl();
-                string val_label = string{"##val"} + si;
-                if(rule->loc == match_location::lua_script) {
-
-                    // get selected index
-                    unsigned int selected{0};
-                    for(unsigned int j = 0; j < g_script.rule_function_names.size(); j++) {
-                        if(g_script.rule_function_names[j] == rule->value) {
-                            selected = j;
-                            break;
-                        }
-                    }
-
-                    w::combo(val_label, g_script.rule_function_names, selected, 250);
-                    w::tt(strings::LuaScriptTooltip);
-
-                    // reassign value
-                    if(!g_script.rule_function_names.empty()) {
-                        rule->value = g_script.rule_function_names[selected];
-                    }
-
-                } else {
-                    w::input(rule->value, val_label, true, 250 * app->scale);
+            if(w::div rules_div{"rules_div"}; rules_div) {
+                for(int i = 0; i < bi.rules.size(); i++) {
+                    auto& rule = bi.rules[i];
+                    w::id_frame idg{i};
+                    btw_rule(b, bi, rule, i);
                 }
-
-                // up/down logic is very custom and is bound to the textbox itself
-                if(ImGui::IsItemFocused()) {
-                    if(ImGui::IsKeyPressed(ImGuiKey_UpArrow)) {
-                        stl::move(bi->rules, i, -1, true);
-                    } else if(ImGui::IsKeyPressed(ImGuiKey_DownArrow)) {
-                        stl::move(bi->rules, i, 1, true);
-                    }
-                }
-
-                // is regex checkbox (not for Lua)
-                if(rule->loc != match_location::lua_script) {
-                    w::sl();
-                    w::icon_checkbox(ICON_MD_GRAIN, rule->is_regex);
-                    w::tt(strings::RuleIsARegex);
-                }
-
-                // app mode
-                if(bi->b->engine == bt::browser_engine::chromium) {
-                    w::sl();
-                    w::icon_checkbox(ICON_MD_TAB_UNSELECTED, rule->app_mode);
-                    w::tt("Open in chromeless window");
-                }
-
-                // scope (for "URL" rules)
-                if(rule->loc == match_location::url) {
-                    w::sl();
-                    w::label("|", 0, false);
-                    w::sl();
-                    w::icon_list(url_scopes, (size_t&)rule->scope);
-                }
-
-                // process name selection helper (for "process" rules)
-                if(rule->loc == match_location::process_name) {
-                    w::sl();
-                    if(w::button(fmt::format("{}##{}", ICON_MD_DEVELOPER_BOARD, si))) {
-                        refresh_pop_proc_names_items();
-                        pop_proc_names.open();
-                    }
-                    w::tt(strings::RulePickProcessName);
-
-                    {
-                        w::guard gpop{pop_proc_names};
-                        if(pop_proc_names) {
-                            if(w::input(pop_proc_names_filter, "##proc_filter")) {
-                                pop_proc_names_selected = 0;
-                                pop_proc_names_items_filtered.clear();
-                                for(auto& p : pop_proc_names_items) {
-                                    if(str::contains_ic(p, pop_proc_names_filter)) {
-                                        pop_proc_names_items_filtered.push_back(p);
-                                    }
-                                }
-                            }
-                            w::tt("Filter process names");
-                            if(w::list("##proc", pop_proc_names_items_filtered, pop_proc_names_selected)) {
-                                rule->value = pop_proc_names_items_filtered[pop_proc_names_selected];
-                            }
-                        }
-                    }
-                }
-
-                w::sl();
-                if(w::button(string{ICON_MD_DELETE} + "##" + to_string(i), w::emphasis::error)) {
-                    bi->delete_rule(rule->value);
-                }
-                w::tt("Delete rule");
             }
         }
     }
 
-    void config_app::refresh_pop_proc_names_items() {
-        auto procs = win32::process::enumerate();
-        pop_proc_names_items.clear();
-        for(win32::process& p : procs) {
-            if(!p.is_valid()) continue;
-            string name = p.get_name();
-            if(!name.empty()) {
-                pop_proc_names_items.push_back(name);
-            }
+    void config_app::rediscover_browsers() const {
+        vector<browser> fresh_browsers = discovery::discover_all_browsers();
+        // rediscover profiles in partially managed browsers
+        for(browser& b: g_state.browsers) {
+            if(b.management != management_extent::profiles) continue;
+            browser nb = b; // create a copy
+            nb.profiles.clear();
+            discovery::discover_managed_profiles(nb);
+            fresh_browsers.push_back(nb);
         }
 
-        // deduplicate and sort
-        std::ranges::sort(pop_proc_names_items);
-        pop_proc_names_items.erase(
-            std::unique(pop_proc_names_items.begin(), pop_proc_names_items.end()),
-            pop_proc_names_items.end());
+        fresh_browsers = browser::merge(fresh_browsers, g_state.browsers);
+        g_state.browsers = fresh_browsers;
+        btw_on_app_initialised(*app);
 
-        pop_proc_names_items_filtered = pop_proc_names_items;
-        pop_proc_names_filter.clear();
-    }
-
-    void config_app::rediscover_browsers() {
-        vector<shared_ptr<browser>> fresh_browsers = discovery::discover_all_browsers();
-        fresh_browsers = browser::merge(fresh_browsers, g_config.browsers);
-        g_config.browsers = fresh_browsers;
-
-        string message = fmt::format("Discovered {} browser(s).", g_config.browsers.size());
-        w::notify_info(message);
-    }
-
-    void config_app::add_custom_browser_by_asking() {
-        string exe_path = win32::shell::file_open_dialog("Windows Executable", "*.exe");
-        if(exe_path.empty()) return;
-
-        wstring w_product_name = win32::user::get_file_version_info_string(exe_path, "ProductName");
-        string id = win32::os::create_guid();
-        string name = str::to_str(w_product_name);
-        auto b = make_shared<browser>(id, name, exe_path);
-        b->instances.push_back(make_shared<browser_instance>(b, "default", name, "", ""));
-
-        g_config.browsers.push_back(b);
-
-        // find this new browser and select it (it won't be the last in the list)
-        size_t idx = browser::index_of(g_config.browsers, b);
-        if(idx != string::npos) {
-            selected_browser_idx = idx;
-        }
+        w::toast(emphasis::info,
+                 format("Discovered {} {}", g_state.browsers.size(),
+                        str::pluralize(g_state.browsers.size(), "browser")));
     }
 
     void config_app::recalculate_test_url_matches(const click_payload& cp) {
-        for(auto b : g_config.browsers) {
-            b->ui_test_url_matches = false;
-            for(auto bi : b->instances) {
-                bi->ui_test_url_matches = false;
+        for(auto& b: g_state.browsers) {
+            b.ui_test_url_matches = false;
+            for(auto& bi: b.profiles) {
+                bi.ui_test_url_matches = false;
 
-                for(auto r : bi->rules) {
-                    r->ui_test_url_matches = false;
-                    if(r->is_match(cp, g_script)) {
-                        r->ui_test_url_matches = true;
-                        bi->ui_test_url_matches = true;
-                        b->ui_test_url_matches = true;
+                for(auto& r: bi.rules) {
+                    r.ui_test_url_matches = false;
+                    if(r.is_match(cp, g_script)) {
+                        r.ui_test_url_matches = true;
+                        bi.ui_test_url_matches = true;
+                        b.ui_test_url_matches = true;
                     }
                 }
             }

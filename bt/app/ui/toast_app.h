@@ -4,6 +4,7 @@
 #include "../browser.h"
 #include "../click_payload.h"
 #include "../match_rule.h"
+#include "url.h"
 
 namespace bt::ui {
 
@@ -18,34 +19,29 @@ namespace bt::ui {
             exit
         };
 
-        toast_app(const click_payload& cp, std::shared_ptr<bt::browser_instance> bi);
+        toast_app(const click_payload& cp, const browser_match_result& bmr);
 
         void run();
 
     private:
-        ImVec2 mon_work_pos;
-        ImVec2 mon_work_size;
-
-        //const float EdgePadding = 10.0f;
-        const float AnimSpeed = 0.2f; // between 0 and 1,
-
         anim_stage stage{anim_stage::init};
         const click_payload& cp;
+        grey::common::url cp_url_parsed;
         std::string line1;
-        std::shared_ptr<bt::browser_instance> bi;
-        ImVec2 wnd_size{0, 0};
-        ImVec2 wnd_size_anim{0, 0};
-        ImVec2 mon_mid{0, 0};
+        const browser_match_result& bmr;
+        grey::sz wnd_size{0, 0};
+        grey::sz wnd_size_anim{0, 0};
+        grey::sz mon_mid{0, 0};
         float icon_size;
         float show_timer{0.0f};
+        bool is_hovered{false};
 
         std::string url_host;   // extracted hostname, used for quick rule creation
 
         std::unique_ptr<grey::app> app;
         bool is_open{true};
-        grey::widgets::window wnd_main;
 
         void size_to_fit();
-        void render_content();
+        void render_content() const;
     };
 }

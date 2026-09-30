@@ -12,11 +12,13 @@ namespace bt {
         find_replace,
         o365,
         unshortener,
+        clearurls,
         script
     };
 
     class url_pipeline_step {
     public:
+        virtual ~url_pipeline_step() = default;
 
         const url_pipeline_step_type type;
 

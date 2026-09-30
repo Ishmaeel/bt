@@ -1,7 +1,6 @@
 #include "script_site.h"
 #include <fstream>
 #include <regex>
-#include "../globals.h"
 
 using namespace std;
 

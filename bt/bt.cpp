@@ -1,83 +1,93 @@
-﻿#include <fmt/core.h>
+﻿#include <format>
+#include <thread>
 #include "globals.h"
-#include "../common/str.h"
-#include "win32/process.h"
-#include "app/config.h"
+#include "common/str.h"
+#include "process.h"
 #include "app/url_pipeline.h"
-#include "win32/window.h"
-#include "win32/os.h"
 #include "app/rule_hit_log.h"
 #include "app/url_opener.h"
 #include "cmdline.h"
 #include "app/discovery.h"
+
+#if PLATFORM_WINDOWS
+#include <windows.h>
+#include <shellapi.h>
+#include "win32/os.h"
+#include "common/win32/window.h"
+#endif
 
 //ui
 #include "app/ui/config_app.h"
 #include "app/ui/picker_app.h"
 #include "app/ui/toast_app.h"
 
-// globals.h
-bt::config g_config;
-bt::script_site g_script{bt::config::get_data_file_path("scripts.lua"), true};
-bt::url_pipeline g_pipeline{g_config};
-
 using namespace std;
+using namespace grey::common;
+using namespace bt;
 
-void open(bt::click_payload up, bool force_picker = false) {
-
-    //::MessageBox(nullptr, L"open-up", L"Command Line Debugger", MB_OK);
-
-    g_pipeline.process(up);
+void open(click_payload cp, bool force_picker = false) {
+    g_pipeline.process(cp);
 
     // decision whether to show picker or not
     bool show_picker{force_picker};
-    string pick_reason;
-    if(!show_picker) {
-        if(g_config.picker_always) {
-            show_picker = true;
-            pick_reason = "always";
-        } else if(bt::ui::picker_app::is_hotkey_down()) {
-            show_picker = true;
-            pick_reason = "hotkey";
-        } else if(g_config.picker_on_conflict || g_config.picker_on_no_rule) {
-            auto matches = bt::browser::match(g_config.browsers, up, g_config.default_profile_long_id, g_script);
-            if(g_config.picker_on_conflict && matches.size() > 1) {
-                show_picker = true;
-                pick_reason = "conflict";
-            } else if(g_config.picker_on_no_rule && matches[0].rule.is_fallback) {
-                show_picker = true;
-                pick_reason = "no rule";
-            }
-        }
-    }
+    optional<picker_invoked_reason> picker_reason;
+    bool picker_hotkey_down = ui::picker_app::is_hotkey_down();
 
-    if(show_picker) {
-        bt::ui::picker_app app{up.url};
-        auto bi = app.run();
-        if(bi) {
-            up.url = bi.url;
-            bt::url_opener::open(bi.decision, up);
-            if(g_config.log_rule_hits) {
-                bt::rule_hit_log::i.write(up, bi.decision, "picker:" + pick_reason);
+    vector<browser_match_result> rule_matches;
+    if(!force_picker) {
+        if(ui::picker_app::is_hotkey_down()) {
+            show_picker = true;
+            picker_reason = picker_invoked_reason::hotkey_down;
+        } else {
+            rule_matches = browser::match(g_state.browsers, cp, g_script);
+            if(rule_matches.size() > 1) {
+                show_picker = true;
+                picker_reason = picker_invoked_reason::rule_conflict;
+            } else if(rule_matches.size() == 1) {
+                if(g_state.picker.invoke.on_no_rule && rule_matches[0].rule.is_fallback) {
+                    show_picker = true;
+                    picker_reason = picker_invoked_reason::no_rule_defined;
+                }
             }
         }
     } else {
-        auto matches = bt::browser::match(g_config.browsers, up, g_config.default_profile_long_id, g_script);
-        bt::browser_match_result& first_match = matches[0];
-        first_match.rule.apply_to(up);
-        bt::url_opener::open(first_match.bi, up);
-        if(g_config.log_rule_hits) {
-            bt::rule_hit_log::i.write(up, first_match.bi, matches[0].rule.to_line());
+        picker_reason = picker_invoked_reason::forced;
+    }
+
+    if(show_picker) {
+        // choice narrows down only on rule conflict
+        vector<profile_selection> limited_choices;
+        if(picker_reason == picker_invoked_reason::rule_conflict) {
+            for(auto& match : rule_matches) {
+                limited_choices.push_back(match.profile);
+            }
+        }
+        ui::picker_app app{cp, limited_choices.empty() ? std::nullopt : std::make_optional(limited_choices)};
+        const auto pr = app.run();
+        if(pr) {
+            cp.url = pr.url;
+            url_opener::open(*pr.choice, cp);
+            if(g_state.log_rule_hits) {
+                rule_hit_log::i.write(cp, *pr.choice, picker_reason, nullopt);
+            }
+        }
+    } else {
+        auto matches = browser::match(g_state.browsers, cp, g_script);
+        browser_match_result& first_match = matches[0];
+        first_match.rule.apply_to(cp);
+        url_opener::open(first_match.profile, cp);
+        if(g_state.log_rule_hits) {
+            rule_hit_log::i.write(cp, first_match.profile, std::nullopt, matches[0]);
         }
 
-        if(g_config.toast_on_open) {
-            bt::ui::toast_app app{up, first_match.bi};
+        if(g_state.toast.enabled) {
+            ui::toast_app app{cp, first_match};
             app.run();
         }
     }
 }
 
-string get_command(const string& data, string& command_data) {
+static string get_command(const string& data, string& command_data) {
     // Find the position of the first space character
     size_t pos = data.find(' ');
 
@@ -91,22 +101,17 @@ string get_command(const string& data, string& command_data) {
     return data.substr(0, pos);
 }
 
-void execute(const string& data) {
-
+static void execute(const string& data) {
     // will be set to "true" if "pick" command is detected
     bool force_picker{false};
     string clean_data = data; // copy of the data, will be used for further processing
 
-
     if(data.empty() || data.starts_with(ArgSplitter)) {
-        // if data starts with argsplitter that means command line is empty
-
-        bt::ui::config_app app;
+        // if data starts with ArgSplitter that means command line is empty, so we invoke the configuration util
+        ui::config_app app;
         app.run();
-
         return;
     }
-
 
     // try to extract command from the data, which is the first word in the data string
     string command_data;
@@ -121,104 +126,116 @@ void execute(const string& data) {
             c.exec(command, command_data);
             return;
         } else if(command == "discover") {
-            vector<shared_ptr<bt::browser>> fresh_browsers = bt::discovery::discover_all_browsers();
-            fresh_browsers = bt::browser::merge(fresh_browsers, g_config.browsers);
-            g_config.browsers = fresh_browsers;
-            g_config.commit();
+            vector<browser> fresh_browsers = discovery::discover_all_browsers();
+            fresh_browsers = browser::merge(fresh_browsers, g_state.browsers);
+            g_state.browsers = fresh_browsers;
+            g_config.serialize();
             return;
         }
     }
-
-
 
     // if we reached this point, it's a normal operation mode
     // 0 - url
     // 1 - HWND
     auto parts = str::split(clean_data, ArgSplitter, true);
-    bt::click_payload up{parts[0]};
+    string url = parts[0];
+    click_payload cp{.url = url, .raw_url = url};
 
-    up.source_window_handle = (HWND)(DWORD)str::to_ulong(parts[1], 16);
 
-    win32::window win{up.source_window_handle};
-    up.window_title = win.get_text();
+#if PLATFORM_WINDOWS
+    cp.source_window_handle = reinterpret_cast<HWND>(str::to_ulong(parts[1], 16));
+    win32::window win{cp.source_window_handle};
+    cp.window_title = win.get_text();
+    auto pid = win.get_pid();
+    cp.process_id = std::to_string(pid);
+    process proc{pid};
+    cp.process_path = proc.get_path();
+    cp.process_name = proc.get_name();
+    cp.process_description = proc.get_description();
+#endif
 
-    win32::process proc{win.get_pid()};
-    up.process_path = proc.get_module_filename();
-    up.process_name = proc.get_name();
-    up.process_description = proc.get_description();
-#if _DEBUG
+#if PLATFORM_LINUX
+    int pid = str::to_int(parts[1]);
+    process proc{pid};
+    cp.process_id = std::to_string(pid);
+    cp.process_name = proc.get_name();
+    cp.process_path = proc.get_path();
+    cp.process_description = proc.get_description();
+#endif
+
+#ifndef NDEBUG
     if(command == "toast") {
-        bt::ui::toast_app app{up, g_config.browsers[0]->instances[0]};
+        cp.url = command_data;
+        browser_match_result bmr{browser::get_default(g_state.browsers).value(), match_rule{"a rule description"}};
+        ui::toast_app app{cp, bmr};
         app.run();
         return;
     }
 #endif
 
-    open(up, force_picker);   // open-up hahaha
+    open(cp, force_picker);   // open-up hahaha
 }
 
-/**
- * @brief Shows a message box with the command line arguments (for debugging purposes)
- * @param argc 
- * @param argv 
- */
-void debug_args_msgbox(int argc, wchar_t* argv[]) {
-    if(g_config.get_flag("debug_args") == "y") {
-        wostringstream msg;
-        msg << "count: " << argc << endl;
-        for(int i = 0; i < argc; i++) {
-            msg << i + 1 << ": [" << argv[i] << "]" << endl;
-        }
-        auto fg = win32::window::get_foreground();
-        win32::process p{fg.get_pid()};
-        msg << "by: [" << str::to_wstr(p.get_name()) << "]";
-
-        ::MessageBox(nullptr, msg.str().c_str(), L"Command Line Debugger", MB_OK);
-    }
-}
-
-bool check_min_os_version() {
-    if(!win32::os::is_windows11_or_greater()) {
-        ::MessageBox(nullptr, L"Windows 11 is the minimum supported OS version", L"Unsupported OS", MB_OK | MB_ICONERROR);
-        return false;
-    }
-    return true;
+string get_parent_arg() {
+#if PLATFORM_WINDOWS
+    return format("{:x}", (DWORD)(win32::window::get_foreground().get_handle()));
+#else
+    // on Linux we can use parent process ID
+    process proc;
+    auto parent = proc.get_parent();
+    return format("{}", parent.get_pid());
+#endif
 }
 
 /**
  * @brief Parses incoming arguments and shapes them into universal command format.
- * @param argc 
- * @param argv 
+ * @param args
  * @return 
  */
-string parse_args(int argc, wchar_t* argv[]) {
+string parse_args(const vector<string>& args) {
     string arg;
 
-    for(int i = 1; i < argc; i++) {
-        string pt = str::to_str(wstring(argv[i]));
-        if(!arg.empty()) arg += " ";
+    for(int i = 0; i < args.size(); i++) {
+        const string pt = args[i];
+        if(!arg.empty()) arg += ' ';
         arg += pt;
     }
 
-    arg = fmt::format("{}{}{:x}",
+    string parent_arg = get_parent_arg();
+
+    return format("{}{}{}",
       arg,
       ArgSplitter,
-      (DWORD)(win32::window::get_foreground().get_handle()));
-
-    return arg;
+      parent_arg);
 }
 
-int wmain(int argc, wchar_t* argv[], wchar_t* envp[]) {
-    // Introduced in 5.6.1, removed in 5.6.3
-    //if(!check_min_os_version()) {
-    //    return 1;
-    //}
+string parse_args(string arg) {
+    str::trim(arg, "\"");   // arg can be quoted
+    string parent_arg = get_parent_arg();
 
-    debug_args_msgbox(argc, argv);
+    return format("{}{}{}",
+      arg,
+      ArgSplitter,
+      parent_arg);
+}
 
-    string arg = parse_args(argc, argv);
+#if PLATFORM_WINDOWS
 
-    execute(arg);
-
+int wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine, int nCmdShow) {
+    // ::MessageBox(NULL, pCmdLine, NULL, MB_OK);
+    execute(parse_args(str::to_str(pCmdLine)));
     return 0;
 }
+
+#else
+
+int main(int argc, char* argv[]) {
+    vector<string> args;
+    for (int i = 1; i < argc; i++) {
+        args.push_back(string(argv[i]));
+    }
+    execute(parse_args(args));
+    return 0;
+}
+
+#endif

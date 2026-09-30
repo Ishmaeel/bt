@@ -1,3 +1,201 @@
+## 6.3.0
+
+🍞 💏 Toasted Brave Containers!!!
+
+### New features
+
+- [Brave containers](https://brave.com/blog/containers/) are [totally supported](https://www.aloneguid.uk/projects/bt/#containers) (needs to be explicitly enabled in Brave itself, works with Brave and Brave Origin). Discovery understands container names and colors.
+- [Script editor](https://www.aloneguid.uk/projects/bt/#scripting): added two buttons to add a template of a new rule and new pipeline function.
+- [Removing trackers from URLs](https://www.aloneguid.uk/projects/bt/#clearurls). BT now removes trackers from URLs, and this is on by default.
+  - [ClearURLs](https://github.com/ClearURLs/Rules) is used as a rule database, which has a very permissive license, long history, and continuous open-source development. The database ships with Browser Tamer as a part of the installation as `clearurls_rules.json` file, and each new release includes autmatic updates, if any.
+  - There are no external dependencies, downloads, helper processes, etc. Cleaning is done entirely within the application itself. Switching this off will disable tracker removal and any resource usage associated with it (if any).
+  - When a tracker is removed, you will be notified in the toast and the picker, depending on the user's preferences.
+  - Your choice to disable removal of trackers is respected for real: no database is loaded and no extra processing is performed.
+- Fully managed browsers can now be deleted as well. They will rea-appear on rediscovery anyway, however, all the customizations will be lost.
+
+### Improvements
+- 🍞 Ergonomic improvements in Toast:
+  - Hovering on the first line shows full process details for geeks.
+  - Hovering on the browser icon shows formatter browser/profile information.
+  - Only the domain part of the URL is rendered in the toast. This is to save space as the scheme is not that interesting.
+  - When handling local files, Toast properly shows the file path rather than an awkward pretend URL.
+- Clipboard functions on Linux now use native calls instead of spawning a clipboard process which may not be present. This also works on Mac (for the upcoming macOS release).
+- Slight redesign of the browser list in configuration – toolbar is more announced and does not scroll with the browser list itself. Selected browser has a different background rather than just a thin border. 
+- Script editor redesigned into two windows – one for code and another for running the script. This way you can have more space on the screen when designing scripts.
+- Gecko (Firefox/Waterfor etc.) settings for discovering legacy profiles and containers are now configurable per browser rather than globally. By default, legacy profiles are not discovered, and containers are.
+- Nicer looking health check popups with different colors and error messages.
+- Unsatisfactory health is displayed as a pulsating red heart.
+- URL processing pipeline is now recursive. What this means is pipeline steps will run in the loop until no more changes are made by any of the pipeline steps. To prevent infinite loops, the maximum number of iterations is set to 10.
+- `clicks.csv` has a few improvements:
+  - I now record both original and transformed URLs in the CSV file. This is useful for debugging and analysis purposes. Before, only transformed URLs were recorded.
+  - Click files are now rolled over by month.
+
+### Bugs fixed
+- 🍞 Toast would often cause hanging `bt.exe` on Windows. This happens when it's animated to 0 or negative size – Windows is clever enough to decide that the window is invisible rather than visible with zero size, and BT would enter an idle state rather than terminating when all windows are closed. Something I learned about Windows.
+- When the config application is open, health checks are performed every 5 seconds to avoid a stale state after you have changed the default browser.
+- Unshortening for URLs was not implemented on Linux because I never added networking capabilities. This is now working via libcurl because Linux does not have a built-in HTTP stack like Windows or macOS.
+- Did you know the Brave browser has Tor built-in? Because no one told me it's broken. Autodiscovery now supports Tor mode in Brave again.
+
+## 6.2.3
+
+- Fixed the picker bug #247 when active selection text was not visible. Thanks, @iamthelara. I'm not sure why this happened, but I was using some legacy ImGui API that didn't need to be used at all, so it's even faster now.
+- Long browser labels also were not clipped, fixed this too.
+- Rude LLM spammers and "AI-bros" are now redirected to the nearest available f-off.
+
+## 6.2.2
+
+### Bugs fixed
+- `.exe` version was stuck on 5.7.0 when viewing `bt.txt` file properties in Windows. This is becuase `.rc` file had invalid version numbers.
+- "discover system browsers" button did not do anything after clean install. This is most likely what #242 by @tariano was indicating, but it did not have detailed description of the issue.
+
+## 6.2.1
+
+Bug fixed: CAPS LOCKS hotkey detection was wrong – I was checking where the key is pressed rather than toggled. Schoolthey error. This is now fixed, and as a bonus, the configuration app displays a checkbox when it detects any hotkeys are pressed so you can visually check it.
+
+
+
+https://github.com/user-attachments/assets/902eaaed-a9e3-4e14-8178-5986a1d1ad5b
+
+P.S. Hey, if you like BT-style minimalistic utils, you might like to check out [Markwright](https://www.aloneguid.uk/projects/mw/). It's a tiny screen annotation tool that I made purely for myself a while ago and decided to share with others.
+
+## 6.2.0
+
+This release was a considerable amount of actual human work without "AI" sloptributions. It contains new features, polished UI, and bug fixes. Please consider [sponsoring me](https://www.aloneguid.uk/sponsor/) if you are interested in the successful future of this project 💖. Next time you are buying "AI tokens", maybe it's better to spend them on BT instead ;)
+
+### Improvements
+
+- During the initial configuration, the system message is properly centered and has a better overall look.
+<img width="600" alt="no-browsers" src="https://github.com/user-attachments/assets/db13782d-f02f-4326-b050-8b45910d4a42" />
+
+- For custom browsers there is only a single profile ever. Therefore, there is no need to show tabs.
+- Custom generic browser "arg" is now editable, and "extra arg" is hidden.
+- 🐧 Linux autodiscovery additionally detects:
+  - Brave (Brave Origin was already detected) installed via package manager and Snap. 
+  - Chromium installed via Snap Store. 
+  - Vivaldi installed via Snap Store. 
+  - Opera installed via Snap Store.
+<img width="600" alt="image" src="https://github.com/user-attachments/assets/b233ba52-1189-4334-80f3-ab4bae19afc7" />
+
+- 🍞 Toast opacity is configurable in settings (see General/Toast). Toast becomes fully opaque on hover.
+- 🍞 Toast animation duration is also configurable in settings, between 0.1 to 5 seconds.
+<img width="400" alt="image" src="https://github.com/user-attachments/assets/69566767-012f-4637-9ac3-b5a7ff737465" />
+
+  
+- 🍞 Toast geekout:
+  - Hovering on the browser icon shows the browser and profile name.
+  - Hovering on the URL shows the full URL.
+  - If a non-default rule was hit, the "rule" icon appears, and hovering on it shows the rule details.
+- ⌨️ Number pad keys are now supported for navigating the picker (`0-9` and `Enter` key) thanks to @AVHon in #237.
+- ⌨️ Picker number can go up to 10 (was `1-9`). Pressing `0` invokes the 10th profile. This makes sense as on the keyboard `0` goes physically after `9` so why not use it?
+- Picker label can be configured in four modes (none, browser and profile (the default), browser, or profile).
+- 🐧 Opacity for picker and toast is now fully supported on Linux:
+
+https://github.com/user-attachments/assets/c374f8a3-ba48-44d0-9e58-7759add2696e
+
+### Bugs fixed
+- `bt.exe` was sometimes hanging after showing toast notification (thread sync issue).
+- 🐧 Keyboard detection engine is rewritten to be faster on Windows and actually work on Linux. I use `udev` on Linux, which means your user needs to be in the `input` group to use it (`sudo usermod -aG input $USER`) which is done automatically via `dpkg` so you don't have to worry about it.
+- [`bt browser set default`](https://www.aloneguid.uk/projects/bt/#set-default-browser) command was not saving the result.
+- Re-fixed "safelinks" for a missed host in #221. Thanks @
+  jorupp.
+
+## 6.1.1
+
+- Autodiscovery no longer misidentifies developer builds of itself as a new browser.
+- Fixed Waterfox autodiscovery duplicating "Private" profiles on each scan. **This was not, as initially suspected, an attempt to escape containment.**
+
+## 6.1.0
+
+**New:** Picker shows labels and selection rectangle, and dynamically adjusts to show all profiles horizontally and vertically. New options to customise this, such as label font size, item rounding, etc. were added to settings as well:
+
+<img width="1901" height="576" alt="image" src="https://github.com/user-attachments/assets/23367a99-42e7-4659-8e1b-17aa12317cfd" />
+
+
+Improved:
+- Microsoft Teams "safelinks" – more formats are supported, thanks to @jorupp in #221.
+
+More hotfixes:
+- Tools/Open Windows Default opens focused at BT instead of the full list. It's also excluded for the Linux builds.
+- Linux: do not include myself (bt) in the list of auto-discovered browsers.
+- Linux: libopengl0 dependency wasn't installed.
+
+## 6.0.2
+More hotfixes, mostly done by @morgaesis. I dedicate this release to you!
+
+- Hidden profiles become visible again after rediscovery in #233 by @morgaesis.
+- On rule conflict, only the default browser profile was shown in the picker in #229 by @morgaesis.
+- Waterfox (or in fact, any Firefox-based browser but not Firefox itself) profile detection did not detect anything other than "in-private". Thanks to @joeblowma in #223 for the amazing investigation work.
+
+## 6.0.1
+
+The first set of hotfixes, here we go:
+- Unexpected error in the UI, thanks to @egreenie in #232.
+- "state changed" notification wasn't supposed to show all the time – this was for development only.
+- Linux: included OpenGL dependency in the `.deb` manifest.
+- Linux: Firefox installed via Snap wasn't detecting the correct data folder.
+
+## 6.0.0
+
+V6 is new, so expect bugs for the next few minor releases. There is no WinGet support yet due to architecture changes (see below).
+
+### Breaking changes
+
+- BT is moving off _portable version_ to make **your** life easier. From small touches like application icon available in the uninstaller, medium like having a start menu shortcut, to big ones like having BT already registered as a protocol handler during the installation phase. MSI installer also makes sure BT is uninstalled correctly, including all the registry keys it needs to create to register as a system browser.
+- Configuration is not backward-compatible with previous versions. It's now stored in the correct config location (Roaming home on Windows, and XDG_HOME on Linux). The format has changed from `.ini` to `.yml` so it's more expressive and less error-prone. YAML also simplifies underlying C++ code.
+- Support for UWP browsers is removed. Damn it, UWP is one of the shittiest technologies of all time.
+- Removed legacy picker invocation options:
+  - "Always" – there's no use case for this.
+  - "On rule conflict" – picker is always invoked on rule conflict now.
+- `hit_log.csv` is replaced by `clicks.csv` and includes much more information about browser launches, rule conflicts, and rule hits.
+
+### New features
+- You can add a custom browser not just by path but by type (Chromium or Gecko) as well. This allows specifying data directory for browsers that are not auto-discovered for one or another reason, for instance, portable browsers.
+- Profiles can be configured to have a custom highlight color. When set, the picker will draw a circle around the icon with the specified color.
+- [Brave Origin](https://brave.com/origin/) Autodiscovery is supported.
+- Firefox container colors are discovered into highlight color.
+- Picker maximum width in percentage of monitor space is configurable.
+- An early version of Browser Tamer is available to install on Debian-compatible Linux x64 distros, use the provided `.deb` package.
+- Native Windows ARM build is available.
+- When rule conflicts are detected, the picker only shows conflicting choices, not the entire browser list.
+
+### Improvements
+- Slightly redesigned, more ergonomic user interface.
+- Configuration is saved and restored seamlessly in the background. There is no button to save it or reload anymore. "It just works".
+- When clicking on the health check button to set the default browser, BT opens the system page already navigated to Browser Tamer, so you don't need to look for it (using OS deep-linking)
+- Number keys (1-9) in the picker have circular background so it's easier to spot them.
+
+### Bugs fixed
+- Autodiscovery would detect new Chromium-based browsers, but if the data folder could not be detected, they would be still marked as Chromium with one profile – "Incognito". Now they are detected as "generic".
+- Process picker would randomly not open at all.
+
+### Tech stuff
+- Project upgraded to C++ 23.
+- Cleanup: a lot of legacy code is deleted.
+
+## 5.6.12
+
+improvement: process name and description can be determined more reliably even with fewer permissions, but also works better on non-US English systems.
+
+## 5.6.11
+
+bug fixed: Toast width calculation was wrong, it was using URL text which is not shown by default anymore.
+
+## 5.6.10
+
+### Improvements
+- Toast has bolder coloring, and only displays domain part for the URL (you can still hover over to get the full URL).
+
+### Bugs fixed
+- UI: Rounded corners would disappear when the non-main window is re-opened.
+- When settings are open, when the picker is open and "close on focus loss" is **on**, settings and picker will forec-close immediately, because picker has lost the focus. Therefore you weren't able to access picker settings at all (#210).
+
+
+## 5.6.9
+
+### Bugs fixed
+- Picker would force exit if icon images could not be loaded.
+- If you use multiple monitors, picker will open on a monitor where mouse cursor is (#212).
+
 ## 5.6.8
 
 ### New
@@ -347,7 +545,7 @@ Fixed a bug where picker would not show up if it was configured to be shown on c
 ## 4.0.0
 
 - Multiple picker hotkeys can be configured, you can even turn them all on at the same time.
-- "URL tester" is now built into main configuration window and highlights matched browsers, profiles and rules. This is to avoid confusion and make it more ergonomic.
+- "URL tester" is now built into main configuration window and highlights matched browsers, profiles, and rules. This is to avoid confusion and make it more ergonomic.
 - Redesigned menu structure, moving items where they belong.
 - URL Picker is completely rewritten. Browsers and profiles are now listed as a tree view, removing the need to sort flat list by some means like popularity or user-defined order.
 - You can assign your own custom icon to custom defined browsers.
@@ -501,7 +699,7 @@ Bug fixed - when editing rule, you could not jump to next edit box with `tab` or
 - Match rules support regular expressions syntax.
 - Support for Firefox Containers added! Firefox containers link redirection works with [Open external links in a container by Denys H](https://addons.mozilla.org/en-GB/firefox/addon/open-url-in-container/?utm_source=addons.mozilla.org&utm_medium=referral&utm_content=search) extension or my own [Browser Tamer extension](https://addons.mozilla.org/en-GB/firefox/addon/browser-tamer/).
 - Added [Firefox integration extension](https://addons.mozilla.org/en-GB/firefox/addon/browser-tamer/) (link available from `Help` menu) and published source code for Chromium and Firefox extensions.
-- Added native support for [Waterfox](https://www.waterfox.net/). This means BT will treat Waterfox just like Firefox, including support for profiles, private mode, containers and the rest.
+- Added native support for [Waterfox](https://www.waterfox.net/). This means BT will treat Waterfox just like Firefox, including support for profiles, private mode, containers, and the rest.
 
 ### Improvements
 
@@ -660,7 +858,7 @@ Bug fixed - when editing rule, you could not jump to next edit box with `tab` or
 ### New Features
 
 - Status bar displays current CPU load of your system.
-- Metrics window is available from browser right panel, showing realtime graphs of CPU, Memory and number of processes of the browser in general.
+- Metrics window is available from browser right panel, showing realtime graphs of CPU, Memory, and number of processes of the browser in general.
 
 
 ## 3.0.0
@@ -817,7 +1015,7 @@ Bug fixed - when editing rule, you could not jump to next edit box with `tab` or
 
 ### New Features
 
-- completely redesigned URL picker - more modern, scrollable and adjustable
+- completely redesigned URL picker - more modern, scrollable, and adjustable
 - URL picker now allows to copy URL to clipboard and cancel
 
 

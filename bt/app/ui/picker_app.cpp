@@ -1,166 +1,148 @@
 ﻿#include "picker_app.h"
 #include <memory>
-#include "fss.h"
 #include "../../globals.h"
-#include "../../res.inl"
-#include "fmt/core.h"
-#include "../common/win32/user.h"
-#define _USE_MATH_DEFINES
-#include <math.h>
-#include "../../common/win32/os.h"
-#include "../../common/win32/shell.h"
+#include <format>
 #include "btwidgets.h"
+#include "common/clipboard.h"
+#include "common/keyboard.h"
+
+#if PLATFORM_WINDOWS
+#include "win32/os.h"
+#include "win32/shell.h"
+#endif
 
 using namespace std;
-namespace w = grey::widgets;
+using namespace grey;
+using namespace grey::common;
+namespace w = widgets;
 
 namespace bt::ui {
-    picker_app::picker_app(const string& url) 
-        : url{url}, title{APP_LONG_NAME " - Pick"},
-        app{grey::app::make(title, 100, 100)},
-        wnd_main{title, &is_open},
-        wnd_settings{"Settings", &is_settings_open} {
+    picker_app::picker_app(const click_payload& cp, std::optional<std::vector<profile_selection> > selections)
+        : cp{cp}, title{APP_LONG_NAME " - Pick"},
+          app{app::make(title, {100, 120})} {
+        app->fonts.load_icons = true;
+        app->initial_theme_id = g_state.ui_theme;
+        app->can_resize = false;
+        app->center_on_screen = true;
+        app->chrome = g_state.picker.show_native_chrome ? system_chrome::native : system_chrome::headerless;
 
-        app->initial_theme_id = g_config.theme_id;
-        app->win32_can_resize = false;
-        app->win32_center_on_screen = true;
-        app->win32_close_on_focus_lost = g_config.picker_close_on_focus_loss;
-        app->win32_always_on_top = g_config.picker_always_on_top;
-        app->win32_title_bar = g_config.picker_show_native_chrome;
+        app->always_on_top = g_state.picker.always_on_top;
+#if PLATFORM_WINDOWS
+        app->win32_close_on_focus_lost = g_state.picker.close_on_focus_loss;
+#endif
         auto cc = app->get_clear_color();
-        ImU32 cc1 = w::rgb_colour{ImVec4(cc[0], cc[1], cc[2], cc[3])};
+        ImU32 cc1 = rgb_colour{ImVec4(cc[0], cc[1], cc[2], cc[3])};
         clear_color = cc1;
 
-        // process URL with pipeline
-        {
-            click_payload up{url};
-            g_pipeline.process(up);
-            this->url = up.url;
+        if(selections) {
+            choices = *selections;
+        } else {
+            choices.clear();
+            for(auto& browser: g_state.browsers) {
+                if(browser.is_hidden) continue;
+                for(size_t i = 0; i < browser.profiles.size(); i++) {
+                    if(browser.profiles[i].is_hidden) continue;
+                    choices.emplace_back(browser, i);
+                }
+            }
         }
-
-        choices = browser::to_instances(g_config.browsers, true);
 
         app->on_initialised = [this]() {
             btw_on_app_initialised(*app);
-
-            wnd_main
-                //.size(wnd_width, wnd_height_normal)
-                .no_titlebar()
-                .no_resize()
-                .border(g_config.picker_border_width)
-                .fill_viewport()
-                //.no_background()
-                .no_scroll();
-
-            cnt_top
-                .auto_size_y()
-                .padding(10, 10);
-
-            cnt_blist
-                .background(true)
-                .horizontal_scrollbar();
-
-            wnd_settings
-                .no_collapse()
-                .size(400.0f, 0)
-                .no_scroll()
-                .border(1);
         };
-
     }
 
     picker_app::~picker_app() {
-        g_config.commit();
+        if(!creator_rule.empty()) {
+            const profile_selection& choice = choices[active_idx];
+            auto& p = const_cast<browser_profile&>(choice.p());
+            p.rules.push_back(creator_rule);
+        }
     }
 
     picker_result picker_app::run() {
-        app->run([this](const grey::app& app) {
+        app->run([this] {
             return run_frame();
         });
 
-        return picker_result{decision, url};
+        return picker_result{.choice = final_choice, .url = cp.url};
     }
 
-    bool picker_app::is_hotkey_down() {
-        bool k_shift = win32::user::is_kbd_shift_down();
-        bool k_ctrl = win32::user::is_kbd_ctrl_down();
-        bool k_alt = win32::user::is_kbd_alt_down();
-        bool k_caps = win32::user::is_kbd_caps_locks_on();
+    bool picker_app::is_hotkey_down(bool configured) {
+        keyboard::refresh_state();
 
-        return
-            (g_config.picker_on_key_as && (k_alt && k_shift)) ||
-            (g_config.picker_on_key_ca && (k_ctrl && k_alt)) ||
-            (g_config.picker_on_key_cs && (k_ctrl && k_shift)) ||
-            (g_config.picker_on_key_cl && k_caps);
+        bool k_shift = keyboard::is_any_key_down(key::left_shift, key::right_shift);
+        bool k_ctrl = keyboard::is_any_key_down(key::left_ctrl, key::right_ctrl);
+        bool k_alt = keyboard::is_any_key_down(key::left_alt, key::right_alt);
+        bool k_caps = keyboard::is_key_toggled(key::caps_lock);
+
+        if(configured) {
+            return
+                    (g_state.picker.invoke.on_key_alt_shift && (k_alt && k_shift)) ||
+                    (g_state.picker.invoke.on_key_control_alt && (k_ctrl && k_alt)) ||
+                    (g_state.picker.invoke.on_key_control_shift && (k_ctrl && k_shift)) ||
+                    (g_state.picker.invoke.on_key_caps_locks && k_caps);
+        }
+
+        return k_alt || k_ctrl || k_shift || k_caps;
     }
 
     bool picker_app::run_frame() {
-
-        app->win32_transparency_window_alpha = g_config.picker_opacity;
-
-        // get monitor dimensions
-        int mon_idx = app->find_monitor_for_main_viewport();
-        if(mon_idx != -1) {
-            ImGuiPlatformIO io = ImGui::GetPlatformIO();
-            ImGuiPlatformMonitor monitor = io.Monitors[mon_idx];
-            mon_work_pos = monitor.WorkPos;
-            mon_work_size = monitor.WorkSize;
-        }
+        app->opacity = g_state.picker.opacity;
 
         {
-            // window padding off for full use of space and more correct size calculations
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-
-            w::guard gw{wnd_main};
-
             if(choices.empty()) {
-                w::label("no browsers", w::emphasis::error);
+                w::lbl("no browsers", {.emp = emphasis::error, .center_x = true, .center_y = true});
             } else {
+                point cur1 = w::cur_get();
 
-                ImVec2 cur = w::cur_get();
-
-                with_container(cnt_top,
+                if(w::div top{"top", {.auto_resize_y = true}}; top) {
                     render_action_menu();
-                );
-
-                ImGui::Spacing();
-
-                if(pre_menu_height == 0.0f) {
-                    ImVec2 cur1 = w::cur_get();
-                    //float y = ImGui::GetWindowViewport()->WorkPos.y;
-                    //pre_menu_height = cur.y - y;
-                    pre_menu_height = cur1.y - cur.y;
-
-                    // add ImGui element spacing
-                    pre_menu_height += ImGui::GetStyle().ItemSpacing.y * 2;
+                    render_rule_creator();
                 }
+
+                point cur2 = w::cur_get();
+                header_height = cur2.y - cur1.y;
 
                 recalc();
 
-                with_container(cnt_blist,
+                if(w::div blist{"blist", {.has_background = true}}; blist) {
                     render_list();
-                );
+                }
             }
-            ImGui::PopStyleVar();
         }
 
         if(is_settings_open) {
-            w::guard gw{wnd_settings};
+            w::wnd w{
+                "Settings", {
+                    .open_ptr = &is_settings_open,
+                    .size = {400, 0},
+                    .size_cond = act_condition::once,
+                    .border = 1,
+                    .scrollable = false,
+                    .resizeable = false,
+                    .auto_resize = true
+                }
+            };
             render_settings();
         }
 
-        if(!url_focused) {
-
+        ImGuiIO& io = ImGui::GetIO();
+        if(!io.WantTextInput) {
             // close on Escape key
             if(ImGui::IsKeyPressed(ImGuiKey_Escape)) {
                 is_open = false;
+            }
+
+            if(ImGui::IsKeyPressed(ImGuiKey_R)) {
+                show_rule_creator = !show_rule_creator;
             }
 
             // left or up key moves active_idx down
             if(ImGui::IsKeyPressed(ImGuiKey_LeftArrow) || ImGui::IsKeyPressed(ImGuiKey_UpArrow)) {
                 if(!choices.empty()) {
                     active_idx--;
-                    if(active_idx < 0) active_idx = (int)choices.size() - 1;
+                    if(active_idx < 0) active_idx = static_cast<int>(choices.size()) - 1;
                 }
             }
 
@@ -168,198 +150,321 @@ namespace bt::ui {
             if(ImGui::IsKeyPressed(ImGuiKey_RightArrow) || ImGui::IsKeyPressed(ImGuiKey_DownArrow)) {
                 if(!choices.empty()) {
                     active_idx++;
-                    if(active_idx >= (int)choices.size()) active_idx = 0;
+                    if(active_idx >= static_cast<int>(choices.size())) active_idx = 0;
                 }
             }
 
-            // number keys 1-9 change active_idx
-            for(int key_index = ImGuiKey_1; key_index <= ImGuiKey_9; key_index++) {
-                if(ImGui::IsKeyPressed((ImGuiKey)key_index)) {
-                    active_idx = key_index - ImGuiKey_1;
-                    decision = choices[active_idx];
-                    is_open = false;
-                    break;
+            // number keys 1-0 change active_idx
+            int num_choice = -1;
+            for(int i = 0; i < 10; i++) {
+                if(ImGui::IsKeyPressed(static_cast<ImGuiKey>(ImGuiKey_0 + i)) ||
+                   ImGui::IsKeyPressed(static_cast<ImGuiKey>(ImGuiKey_Keypad0 + i))) {
+                    if(i < choices.size()) {
+                        num_choice = i;
+                        break;
+                    }
                 }
             }
-        }
 
-        // invoke action on Enter
-        if(ImGui::IsKeyPressed(ImGuiKey_Enter)) {
-            if(active_idx >= 0 && active_idx < choices.size()) {
-                decision = choices[active_idx];
+            if(num_choice != -1 && num_choice <= choices.size()) {
+                if(num_choice == 0) num_choice = 10;
+                active_idx = num_choice - 1;
+                final_choice = choices[active_idx];
                 is_open = false;
             }
         }
 
-        //ImGui::ShowDemoWindow();
+        // invoke action on Enter
+        if(ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)) {
+            if(active_idx >= 0 && active_idx < choices.size()) {
+                final_choice = choices[active_idx];
+                is_open = false;
+            }
+        }
+
+        g_config.tick(ImGui::GetIO().DeltaTime);
+
+        w::toast_render_frame();
 
         return is_open;
     }
 
     void picker_app::recalc() {
-        padding = g_config.picker_item_padding * app->scale;
-        icon_size = g_config.picker_icon_size * app->scale;
-        box_size = padding + icon_size + padding;
+        ImGuiStyle& style = ImGui::GetStyle();
+        box_size_scaled = g_state.picker.box_size * w::scale;
+        padding_scaled = g_state.picker.item_padding * w::scale;
+        label_text_size = w::text_size_get("x", g_state.picker.label_size);
+        auto url_size = w::text_size_get(cp.url);
 
-        float max_url_width = ImGui::CalcTextSize(url.c_str()).x + action_button_width * (action_menu_items.size() + 2);
-        float max_w_width = box_size * (choices.size() + 1);
+        // padding should only be used to space out items, not for any calculations inside
+        monitor mon = w::mon_wnd();
+        float max_mon_width = mon.work_area.width() * static_cast<float>(g_state.picker.max_width_perc) / 100.0f;
+        float max_url_width = url_size.width + action_button_width * (action_menu_items.size() + 2);
+        float max_w_width = box_size_scaled * (static_cast<float>(choices.size()) + 1.0f) + style.WindowPadding.x * 2;
         float max_width = max(max_url_width, max_w_width);
+        float w_width = min(max_width, max_mon_width);
 
-        float w_width = min(max_width, mon_work_size.x);
-        float w_height = pre_menu_height + box_size + padding * 2;
+        float box_size_total = box_size_scaled + padding_scaled * 2;
+
+        // how many items can I fit per w_width?
+        items_per_w = static_cast<size_t>(w_width / box_size_total);
+
+        // how many lines do I need to fit all the choices?
+        lines_total = static_cast<size_t>(ceil(static_cast<float>(choices.size()) / static_cast<float>(items_per_w)));
+
+        float w_height = style.WindowPadding.y +
+                         header_height +
+                         box_size_total * lines_total +
+                         style.WindowPadding.y;
+        w_height = min(w_height, mon.work_area.height());
 
         auto target_window_size = ImVec2{w_width, w_height};
 
         if(window_size.x != target_window_size.x || window_size.y != target_window_size.y) {
             window_size = target_window_size;
-            app->resize_main_viewport(window_size.x / app->scale, window_size.y / app->scale);
+            app->resize(window_size);
         }
     }
 
     void picker_app::render_action_menu() {
-
         float max_width = w::avail_x();
-        {
-            // calculate one action button width
-            ImVec2 cur = w::cur_get();
-            w::button(ICON_MD_SETTINGS "##measure"); w::sl();
-            action_button_width = max_width - w::avail_x();
-            w::cur_set(cur);
+        auto& style = ImGui::GetStyle();
+        action_button_width = w::text_size_get(ICON_MD_SETTINGS).width + style.FramePadding.x * 2 + style.ItemSpacing.x;
+        int reserve_spaces = action_menu_items.size() + 1;
+
+        if(cp.trackers_removed > 0) {
+            reserve_spaces++;
+            w::lbl("");w::sl();
+            w::spinner(spinner_type::solar_scale_balls, {
+                .emp = emphasis::error,
+                .radius = w::scaled(7),
+                .speed = 2.0f});
+            if(w::is_hovered()) {
+                w::mouse_cursor(w::mouse_cursor_type::hand);
+                w::tt("Tracker removed.\nClick to copy original URL with trackers to clipboard.");
+                if(w::is_leftclicked()) {
+                    clipboard::set_text(cp.raw_url);
+                    w::toast(emphasis::info, "URL copied to clipboard.");
+                }
+            }
+
+            w::sl();
         }
 
-        float input_width = max_width - (1 + action_menu_items.size()) * action_button_width;
-        w::input(url, "##url", true, input_width);
+        const float input_width = max_width - action_button_width * reserve_spaces;
+        w::input(cp.url, "##url", true, input_width);
         url_focused = w::is_focused();
 
-        if(w::is_hovered()) {
-            /*w::sl();
-            ImVec2 pos = w::cur_get();
-            w::cur_set(ImVec2(pos.x - button_width, pos.y));
-            if(w::button(ICON_MD_OPEN_IN_NEW, w::emphasis::secondary, true, true, "expand")) {
-                url_popup.open();
-            }
-            w::mouse_cursor(w::mouse_cursor_type::hand);
-            w::cur_set(pos);*/
-        }
-
-        for(const action_menu_item& ami : action_menu_items) {
+        for(const auto& [id, icon, tooltip]: action_menu_items) {
             w::sl();
-            if(w::button(ami.icon, w::emphasis::none, true, false, ami.tooltip)) {
-                menu_item_clicked(ami.id);
+            if(w::button(icon, emphasis::none, true, false, tooltip)) {
+                menu_item_clicked(id);
             }
         }
 
         w::sl();
-        if(w::button(ICON_MD_SETTINGS, w::emphasis::none, true, false, "show settings")) {
+        if(w::button(ICON_MD_SETTINGS, emphasis::none, true, false, "show settings")) {
             is_settings_open = !is_settings_open;
         }
+    }
+
+    void picker_app::render_rule_creator() {
+        if(!show_rule_creator) return;
+        if(active_idx >= choices.size()) return;
+
+        const profile_selection& choice = choices[active_idx];
+        btw_rule(const_cast<browser&>(choice.b()), const_cast<browser_profile&>(choice.p()), creator_rule);
     }
 
     void picker_app::render_list() {
         // spacing needs to be turned off for list to avoid gaps horizontally
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
 
+        ImGuiStyle& style = ImGui::GetStyle();
+
         // we want items to be centered in the available space
-        float total_w = box_size * choices.size();
-        float avail_w = ImGui::GetContentRegionAvail().x;
-        if(total_w < avail_w) {
-            float offset = (avail_w - total_w) / 2.0f;
-            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + offset);
-        }
+        int line_count = get_label_line_count();
+        float box_size_total = box_size_scaled + padding_scaled * 2;
+        float icon_size_scaled = box_size_scaled - label_text_size.y * line_count;
+        float total_w = box_size_total * items_per_w;
 
         for(size_t i = 0; i < choices.size(); i++) {
             auto& p = choices[i];
             bool is_active = (i == active_idx);
-            if(i > 0) w::sl();
+            if(i % items_per_w == 0) {
+                float avail_w = w::avail_x();
+                if(total_w < avail_w) {
+                    float offset = (avail_w - total_w) / 2.0f;
+                    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + offset);
+                }
+            } else {
+                w::sl();
+            }
+
+            if(is_active) {
+                point min = w::cur_get();
+                w::draw_rect_filled(rect{min, min + box_size_total},
+                                    rgb_colour{ImGui::GetColorU32(ImGuiCol_Border)},
+                                    g_state.picker.item_rounding);
+            }
 
             {
                 w::group g;
 
                 // render icon and come back to starting position
-                float x0, y0;
-                w::cur_get(x0, y0);
-
-                btw_icon(*app, p, padding, icon_size, is_active);
+                point p0 = w::cur_get();
+                w::cur_set(p0);
+                btw_icon(*app, p, box_size_total / 2 - icon_size_scaled / 2, padding_scaled, icon_size_scaled);
 
                 // draw key highlight
-                if(g_config.picker_show_key_hints && i < 9) {
-                    string label = fmt::format("{}", i + 1);
-                    ImVec2 wsz = ImGui::CalcTextSize(label.c_str());
+                if(g_state.picker.show_key_hints && i < 10) {
+                    string label = format("{}", i + 1);
+                    ImVec2 wsz = w::text_size_get(label, g_state.picker.label_size);
+
+                    // Calculate center for the circle
+                    point circle_center{p0.x + box_size_total / 2.0f, p0.y + padding_scaled};
+                    float radius = max(wsz.x, wsz.y) / 2.0f;
+
+                    // Draw the circle
+                    ImVec4 col = ImGui::GetStyle().Colors[ImGuiCol_FrameBg];
+                    ImU32 circle_color = ImGui::GetColorU32(col);
+                    ImGui::GetWindowDrawList()->AddCircleFilled(circle_center, radius, circle_color);
 
                     // label in the middle-top
-                    w::cur_set(x0 + box_size / 2.0f - wsz.x / 2, y0);
-                    w::label(label.c_str());
+                    w::cur_set({circle_center.x - wsz.x / 2, circle_center.y - wsz.y / 2});
+                    w::lbl(label, {.font_size = g_state.picker.label_size});
                 }
 
-                //ImGui::PopStyleVar();
+                // labels
+                if(line_count > 0) {
+                    point min{
+                        p0.x + padding_scaled / 2, p0.y + padding_scaled + icon_size_scaled + style.FramePadding.y
+                    };
+                    point max{p0.x + box_size_total - padding_scaled / 2, min.y + label_text_size.y * line_count};
+                    float max_width = max.x - min.x;
 
-                // draw label
-                //w::cur_set(x0 + icon_size + padding * 3, y0 + padding + icon_size / 2 - ImGui::GetTextLineHeight() / 2);
-                //w::label(p->get_best_display_name());
+                    w::cur_set(min);
 
-               
+                    {
+                        string line1;
+                        string line2;
+
+                        switch(g_state.picker.label_display) {
+                            case label_display_mode::browser_and_profile:
+                                line1 = p.b().name;
+                                line2 = p.p().name;
+                                break;
+                            case label_display_mode::browser:
+                                line1 = p.b().name;
+                                break;
+                            case label_display_mode::profile:
+                                line1 = p.p().name;
+                                break;
+                        }
+
+
+                        w::clip_rect cr{min, max};
+                        w::dummy({max.x - min.x, max.y - min.y});
+                        //w::draw_rect(rect{min, max}, rgb_colour{ImGuiCol_Border});
+
+                        if(!line1.empty()) {
+                            float line1_width = w::text_size_get(line1, g_state.picker.label_size).width;
+                            ImVec2 line1_pos = min;
+                            if(line1_width < max_width) line1_pos.x += (max_width - line1_width) / 2.0f;
+
+                            w::texter scaler(g_state.picker.label_size);
+                            w::draw_text(line1_pos, emphasis::none, line1);
+                        }
+
+                        if(!line2.empty()) {
+                            float line2_width = w::text_size_get(line2, g_state.picker.label_size).width;
+                            ImVec2 line2_pos = {min.x, min.y + label_text_size.y};
+                            if(line2_width < max_width) line2_pos.x += (max_width - line2_width) / 2.0f;
+
+                            w::texter scaler(g_state.picker.label_size);
+                            w::draw_text(line2_pos, emphasis::none, line2);
+                        }
+                    }
+                }
+
+                w::cur_set(p0);
+                w::dummy(sz::square(box_size_total));
             }
 
             if(w::is_hovered()) {
-                active_idx = (int)i;
+                active_idx = static_cast<int>(i);
                 w::mouse_cursor(w::mouse_cursor_type::hand);
             }
 
             if(w::is_leftclicked()) {
-                decision = choices[active_idx];
+                final_choice = choices[active_idx];
                 is_open = false;
             }
-
-            w::tt(p->get_best_display_name());
         }
 
         ImGui::PopStyleVar();
     }
 
     void picker_app::render_settings() {
-
         w::combo("icon drawing", {
-            "profile on top of browser",
-            "browser on top of profile",
-            "browser only",
-            "profile only"
-        }, (unsigned int&)g_config.icon_overlay);
+                     "profile on top of browser",
+                     "browser on top of profile",
+                     "browser only",
+                     "profile only"
+                 }, (unsigned int&) g_state.icon_overlay);
+        w::enum_combo<label_display_mode>("label", g_state.picker.label_display);
 
-        w::slider(g_config.picker_icon_size, 5, 256, "icon size");
-        w::slider(g_config.picker_item_padding, 0, 100, "padding");
-        w::slider(g_config.picker_inactive_item_alpha, 0.1f, 1.0f, "inactive item alpha");
-        w::checkbox("show key hints (1-9)", g_config.picker_show_key_hints);
-        if(w::slider(g_config.picker_border_width, 0, 10, "border width", 1, true)) {
-            wnd_main.border(g_config.picker_border_width);
+#if PLATFORM_WINDOWS
+        app->win32_close_on_focus_lost = false; // never close app when settings are open
+#endif
+
+        w::slider(g_state.picker.box_size, 5, 256, "item size", 0.1);
+        w::slider(g_state.picker.item_padding, 0, 100, "padding", 0.1);
+        w::slider(g_state.picker.item_rounding, 0, g_state.picker.box_size, "item rounding", 0.1);
+        w::slider(g_state.picker.label_size, -15.0f, 15.0f, "label size", 0.5);
+        w::slider(g_state.picker.max_width_perc, 10, 100, "max width %");
+        w::checkbox("show key hints (1-10)", g_state.picker.show_key_hints);
+        if(w::slider(g_state.picker.border_width, 0, 10, "border width", 1, true)) {
+            app->main_window_opts().border = g_state.picker.border_width;
         }
-        w::slider(g_config.picker_opacity, 50, 255, "window opacity");
-        w::checkbox("show native window chrome", g_config.picker_show_native_chrome);
+        w::slider(g_state.picker.opacity, 0.1, 1, "window opacity");
+        if(w::checkbox("show native window chrome", g_state.picker.show_native_chrome))
+            app->chrome = g_state.picker.show_native_chrome ? system_chrome::native : system_chrome::headerless;
         w::tt("When enabled, the window will have standard OS title bar and borders.\nApplies next time picker opens.");
 
-        if(w::button("reset", w::emphasis::error)) {
-            g_config.picker_icon_size = 32;
-            g_config.picker_item_padding = 10;
-            g_config.picker_inactive_item_alpha = 0.4f;
-            g_config.picker_show_key_hints = true;
-            g_config.picker_border_width = 1;
-            g_config.picker_show_native_chrome = false;
-            g_config.icon_overlay = icon_overlay_mode::profile_on_browser;
-            g_config.picker_opacity = 255;
+        w::spc(2);
+        w::sep();
+        if(w::button(ICON_MD_RESTORE " reset", emphasis::error)) {
+            g_state.picker = picker_state{};
         }
-
-        w::spc(3);
     }
 
     void picker_app::menu_item_clicked(const std::string& id) {
         if(id == "copy") {
-            win32::os::set_clipboard_text(url);
+            clipboard::set_text(cp.url);
             is_open = false;
         } else if(id == "email") {
-            win32::os::set_clipboard_text(url);
-            win32::shell::exec(fmt::format("mailto:?body={}", url), "");
+            clipboard::set_text(cp.url);
+#if PLATFORM_WINDOWS
+            win32::shell::exec(format("mailto:?body={}", cp.url), "");
+#endif
             is_open = false;
+        } else if(id == "rule") {
+            show_rule_creator = !show_rule_creator;
         } else if(id == "edit") {
-
         }
+    }
+
+    int picker_app::get_label_line_count() {
+        switch(g_state.picker.label_display) {
+            case label_display_mode::none:
+                return 0;
+            case label_display_mode::browser_and_profile:
+                return 2;
+            case label_display_mode::browser:
+            case label_display_mode::profile:
+                return 1;
+        }
+        return 0;
     }
 }

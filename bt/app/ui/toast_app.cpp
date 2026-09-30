@@ -1,24 +1,26 @@
 #include "toast_app.h"
 #include "../../globals.h"
-#include "../../res.inl"
+#include "../../res.h"
 #include "btwidgets.h"
-#include "win32/os.h"
+#include "platform.h"
+#include "common/str.h"
+#include <cmath>
 #include <fmt/core.h>
+
+#include "clipboard.h"
 
 using namespace std;
 namespace w = grey::widgets;
+using namespace grey;
+using namespace grey::common;
 
 namespace bt::ui {
-    toast_app::toast_app(const click_payload& cpp, std::shared_ptr<bt::browser_instance> bi) :
-        cp{cpp}, bi{bi},
-        app{grey::app::make("toast", 100, 100)},
-        wnd_main{"wtoast", &is_open} {
-        app->initial_theme_id = g_config.theme_id;
-        app->win32_can_resize = false;
-        app->win32_always_on_top = true;
-        app->win32_title_bar = false;
-        app->win32_hide_from_taskbar = true;
-        app->win32_no_activate = true;  // prevent from stealing focus or appearing in alt-tab
+    toast_app::toast_app(const click_payload& cpp, const browser_match_result& bmr) : cp{cpp}, cp_url_parsed{cpp.url},
+        bmr{bmr},
+        app{app::make("toast", sz{100, 100})} {
+        app->fonts.load_all();
+        app->initial_theme_id = g_state.ui_theme;
+        app->can_resize = false;
 
         // extract hostname for quick rule creation
         {
@@ -26,14 +28,18 @@ namespace bt::ui {
             match_rule::parse_url(cp.url, proto, url_host, path);
         }
 
-        wnd_main
-            .no_titlebar()
-            .no_resize()
-            .border(g_config.toast_border_width)
-            .no_collapse()
-            .fill_viewport()
-            //.no_background()
-            .no_scroll();
+        app->always_on_top = true;
+        app->chrome = system_chrome::headerless;
+        app->hide_from_taskbar = true;
+
+#if PLATFORM_WINDOWS
+        app->win32_no_activate = true; // prevent from stealing focus or appearing in alt-tab
+#endif
+
+        auto& opts = app->main_window_opts();
+        opts.open_ptr = &is_open;
+        opts.border = g_state.toast.border_width;
+        opts.scrollable = false;
 
         app->on_initialised = [this]() {
             app->preload_texture("logo", icon_png, icon_png_len);
@@ -43,156 +49,290 @@ namespace bt::ui {
                 app->preload_texture("app_icon", cp.process_path);
             }
         };
-
     }
 
     void toast_app::size_to_fit() {
-        if(stage == toast_app::anim_stage::init) {
+        if(stage == anim_stage::init) {
+            // Init phase happens only once.
+            // Get perfect dimensions for expanded toast.
 
             // get monitor dimensions
-            int mon_idx = app->find_monitor_for_main_viewport();
-            if(mon_idx != -1) {
-                ImGuiPlatformIO io = ImGui::GetPlatformIO();
-                ImGuiPlatformMonitor monitor = io.Monitors[mon_idx];
-                mon_work_pos = monitor.WorkPos;
-                mon_work_size = monitor.WorkSize;
-            }
+            const monitor mon = w::mon_wnd();
 
-            ImVec2 ts = ImGui::CalcTextSize(cp.url.c_str());
-            ImVec2 wpad = ImGui::GetStyle().WindowPadding;
-            icon_size = ts.y;
-            float wnd_width = min(wpad.x * 2 + ts.x + icon_size * app->scale, mon_work_size.x - 20.0f);
-            wnd_size = ImVec2{
-                wnd_width,
-                wpad.y * 2 + ts.y * 2};
-            wnd_size_anim = ImVec2{0, wnd_size.y};  // only animate X
+            ImGuiStyle& style = ImGui::GetStyle();
+            auto space = style.FramePadding;
 
-            mon_mid = ImVec2{
-                mon_work_pos.x + (mon_work_size.x / 2),
-                mon_work_pos.y + mon_work_size.y
+            // What toast is going to display:
+
+            // Line 1: Caller icon + caller info
+            string line1 = cp.process_description;
+            if(line1.empty()) line1 = cp.process_name;
+            if(line1.empty()) line1 = "Unknown";
+            sz line1_text_size = w::text_size_get(line1);
+            icon_size = line1_text_size.height;
+
+            // Line 2: Profile icon + url domain or path + optional rule icon + optional "tracker removed" icon
+            sz line2_text_size = w::text_size_get(cp_url_parsed.host.empty() ? cp_url_parsed.path : cp_url_parsed.host);
+            if(!bmr.rule.is_fallback)
+                line2_text_size.width += space.x + line2_text_size.height + space.x;
+            if(cp.trackers_removed > 0)
+                line2_text_size.width += space.x + line2_text_size.height + space.x;
+
+            ImVec2 wpad = style.WindowPadding;
+            float wnd_width =
+                min(wpad.x + icon_size + space.x + max(line1_text_size.width, line2_text_size.width) + wpad.x,
+                        mon.work_area.width() - 20.0f) +
+                // add extra spacing
+                wpad.x;
+
+            // 2 lines of text + padding
+            wnd_size = {wnd_width,
+                wpad.y + line1_text_size.height + space.y + line2_text_size.height + wpad.y
+            };
+            wnd_size_anim = {0, wnd_size.height}; // only animate X
+
+            mon_mid = {
+                mon.work_area.x_min + (mon.work_area.width() / 2),
+                mon.work_area.y_min + mon.work_area.height()
             };
 
-            stage = toast_app::anim_stage::expand;
+            stage = anim_stage::expand;
         }
 
         // animate size
 
-        if(stage == toast_app::anim_stage::expand) {
-            wnd_size_anim.x += (wnd_size.x - wnd_size_anim.x) * AnimSpeed;
-            if(fabs(wnd_size_anim.x - wnd_size.x) < 1.0f) wnd_size_anim.x = wnd_size.x;
+        if(stage == anim_stage::expand) {
+            float move = (wnd_size.width / g_state.toast.anim_duration) * ImGui::GetIO().DeltaTime;
+            wnd_size_anim.width += move;
+            if(wnd_size_anim.width >= wnd_size.width) wnd_size_anim.width = wnd_size.width;
 
-            if(wnd_size_anim.x == wnd_size.x) {
-                stage = toast_app::anim_stage::show;
+            if(wnd_size_anim.width == wnd_size.width) {
+                stage = anim_stage::show;
             }
 
-            app->resize_main_viewport((int)(wnd_size_anim.x / app->scale), (int)(wnd_size_anim.y / app->scale));
-            app->move_main_viewport((mon_mid.x - wnd_size_anim.x / 2) / app->scale,
-                (mon_mid.y - wnd_size_anim.y) / app->scale);
-        } else if(stage == toast_app::anim_stage::shrink) {
+            app->resize(wnd_size_anim);
+            app->move({(mon_mid.width - wnd_size_anim.width / 2),
+                                    (mon_mid.height - wnd_size_anim.height)});
+        } else if(stage == anim_stage::shrink) {
             // if a popup is open, reverse back to show so the toast stays alive
             if(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
-                stage = toast_app::anim_stage::show;
+                stage = anim_stage::show;
                 show_timer = 0.0f;
-                wnd_size_anim.x = wnd_size.x;
-                app->resize_main_viewport((int)(wnd_size_anim.x / app->scale), (int)(wnd_size_anim.y / app->scale));
-                app->move_main_viewport((mon_mid.x - wnd_size_anim.x / 2) / app->scale,
-                    (mon_mid.y - wnd_size_anim.y) / app->scale);
+                wnd_size_anim.width = wnd_size.width;
+                app->resize(wnd_size_anim);
+                app->move({(mon_mid.width - wnd_size_anim.width / 2),
+                                        (mon_mid.height - wnd_size_anim.height)});
                 return;
             }
 
-            if(wnd_size_anim.x == wnd_size.x) {
-                wnd_size_anim.x -= 1.0f; // start shrinking
-            }
+            float move = (wnd_size.width / g_state.toast.anim_duration) * ImGui::GetIO().DeltaTime;
+            wnd_size_anim.width -= move;
+            // don't let size to be 0
+            if(wnd_size_anim.width <= 2.0f) wnd_size_anim.width = 2.0f;
 
-            wnd_size_anim.x -= (wnd_size.x - wnd_size_anim.x) * AnimSpeed;
-
-            if(wnd_size_anim.x <= 1.0f) {
-                stage = toast_app::anim_stage::exit;
+            if(wnd_size_anim.width <= 2.0f) {
+                wnd_size_anim.width = 2.0f;
+                stage = anim_stage::exit;
                 is_open = false;
+            } else {
+                app->resize(wnd_size_anim);
+                app->move({(mon_mid.width - wnd_size_anim.width / 2),
+                                        (mon_mid.height - wnd_size_anim.height)});
             }
-
-            app->resize_main_viewport((int)(wnd_size_anim.x / app->scale), (int)(wnd_size_anim.y / app->scale));
-            app->move_main_viewport((mon_mid.x - wnd_size_anim.x / 2) / app->scale,
-                (mon_mid.y - wnd_size_anim.y) / app->scale);
-        } else if(stage == toast_app::anim_stage::show) {
+        } else if(stage == anim_stage::show) {
             // pause timer while a popup is open
             if(!ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
                 show_timer += ImGui::GetIO().DeltaTime;
-                if(show_timer >= g_config.toast_visible_secs) {
-                    stage = toast_app::anim_stage::shrink;
+                if(show_timer >= g_state.toast.visible_seconds) {
+                    stage = anim_stage::shrink;
                 }
             }
         }
     }
 
-    void toast_app::render_content() {
-        // line 1
-        if(cp.process_path.empty()) {
-            w::image(*app, "logo", icon_size, icon_size);
-        } else {
-            w::image(*app, "app_icon", icon_size, icon_size);
-        }
-        w::sl();
-        if(!cp.process_description.empty()) {
-            w::label(cp.process_description);
-            if(!cp.process_name.empty()) {
-                w::sl();
-                w::label("(" + cp.process_name + ")");
+    void toast_app::render_content() const {
+        // --- line 1
+
+        {
+            w::group g_line1;
+
+            // small icon
+            if(cp.process_path.empty()) {
+                w::image(*app, "logo", sz::square(icon_size));
+            } else {
+                w::image(*app, "app_icon", sz::square(icon_size));
             }
-        } else if(!cp.process_name.empty()) {
-            w::label(cp.process_name);
-        } else {
-            w::label("unknown", w::emphasis::error);
+
+            w::sl();
+
+            // process description, name, or "unknown"
+            if(!cp.process_description.empty()) {
+                w::lbl(cp.process_description, {.emp = emphasis::primary});
+            } else if(!cp.process_name.empty()) {
+                w::lbl(cp.process_name, {.emp = emphasis::primary});
+            } else {
+                w::lbl("unknown", {.emp = emphasis::error});
+            }
+        }
+        if(w::is_hovered()) {
+            w::rich_tt rtt;
+
+            float col1_start = 80 * w::scale;
+
+            if(!cp.process_id.empty()) {
+                w::lbl("id:");
+                w::sl(col1_start);
+                w::lbl(cp.process_id, {.emp = emphasis::primary});
+            }
+
+            if(!cp.process_name.empty()) {
+                w::lbl("name:");
+                w::sl(col1_start);
+                w::lbl(cp.process_name, {.emp = emphasis::primary});
+            }
+
+            if(!cp.process_description.empty()) {
+                w::lbl("description:");
+                w::sl(col1_start);
+                w::lbl(cp.process_description, {.emp = emphasis::primary});
+            }
+
+            if(!cp.process_path.empty()) {
+                w::lbl("path:");
+                w::sl(col1_start);
+                w::lbl(cp.process_path, {.emp = emphasis::primary});
+            }
+
+            if(!cp.window_title.empty()) {
+                w::lbl("title:");
+                w::sl(col1_start);
+                w::lbl(cp.window_title, {.emp = emphasis::primary});
+            }
         }
 
-        // line 2
-        btw_icon(*app, bi, 0, icon_size, true);
+        // --- line 2
+
+        // profile icon
+        {
+            w::group g_icon;
+            btw_icon(*app, bmr.profile, 0, 0, icon_size);
+        }
+        if(w::is_hovered()) {
+            w::rich_tt rtt;
+
+            w::lbl("browser: ");
+            w::sl(80 * w::scale);
+            w::lbl(bmr.profile.b().name, {.emp = emphasis::primary});
+
+            w::lbl("profile: ");
+            w::sl(80 * w::scale);
+            w::lbl(bmr.profile.p().name, {.emp = emphasis::primary});
+        }
+
         w::sl();
-        w::label(cp.url);
+        w::lbl("");
+
+        // short version of URL
+        if(!cp_url_parsed.scheme.empty()) {
+            w::sl(0, false);
+            w::texter tx{0, font_weight::bold};
+            if(!cp_url_parsed.host.empty()) {
+                w::lbl(cp_url_parsed.host);
+            } else {
+                w::lbl(cp_url_parsed.path);
+            }
+        }
+
+        if(w::is_hovered()) {
+            w::rich_tt rtt;
+
+            const auto& url = cp_url_parsed;
+            w::lbl(url.to_string());
+        }
+
+        if(!bmr.rule.is_fallback) {
+            w::sl();
+            w::lbl(ICON_MD_RULE, {.emp = emphasis::primary});
+            w::tt(bmr.rule.to_string());
+        }
+
+        if(cp.trackers_removed > 0) {
+            w::sl();
+            w::spinner(spinner_type::solar_scale_balls, {
+                .emp = emphasis::error,
+                .radius = w::scaled(8),
+                .speed = 2.0f});
+            if(w::is_hovered()) {
+                w::mouse_cursor(w::mouse_cursor_type::hand);
+                if(w::is_leftclicked()) {
+                    clipboard::set_text(format("{}\n{}", cp.raw_url, cp.url));
+                    w::toast(emphasis::info, "URLs copied to clipboard.");
+                }
+
+                w::rich_tt rtt;
+
+                w::lbl(cp.raw_url, {.emp = emphasis::secondary, .center_x = true});
+                w::lbl(ICON_MD_ARROW_DOWNWARD, {.emp = emphasis::info, .center_x = true});
+                w::lbl(cp.url, {.emp = emphasis::primary, .center_x = true});
+                w::spc();
+                w::sep();
+                w::lbl("Click to copy both URLs to clipboard.", {.emp = emphasis::disabled, .center_x = true});
+            }
+        }
     }
 
     void toast_app::run() {
-        app->run([this](const grey::app& app1) {
-
+        app->run([this]() {
             size_to_fit();
 
+            app->opacity = is_hovered ? 1.0f : g_state.toast.opacity;
+
             {
-                w::guard gw{wnd_main};
+                {
+                    w::group g;
+                    render_content();
+                }
 
-                render_content();
-
-                //ImGui::ShowDemoWindow();
+                is_hovered = w::is_hovered();
 
                 // check if mouse cursor is over the window to pause the timer
-                if(w::is_hovered()) {
+                if(is_hovered) {
                     show_timer = 0.0f;
                 }
 
-                // builds a submenu listing all visible browsers/profiles;
-                // on selection, adds rule_line to that profile and closes the toast
-                auto browser_submenu = [&](const string& label, const string& rule_line) {
-                    if(ImGui::BeginMenu(label.c_str())) {
-                        for(const auto& b : g_config.browsers) {
-                            if(b->is_hidden) continue;
+                // adds new_rule to profile's rule list, skipping duplicates (mirrors browser_profile::add_rule)
+                auto add_structured_rule = [](browser_profile& p, const match_rule& new_rule) {
+                    for(const auto& r : p.rules) {
+                        if(r == new_rule) return;
+                    }
+                    p.rules.push_back(new_rule);
+                };
 
-                            vector<shared_ptr<browser_instance>> visible;
-                            for(const auto& inst : b->instances) {
-                                if(!inst->is_hidden) visible.push_back(inst);
+                // builds a submenu listing all visible browsers/profiles;
+                // on selection, adds new_rule to that profile and closes the toast
+                auto browser_submenu = [&](const string& label, const match_rule& new_rule) {
+                    if(ImGui::BeginMenu(label.c_str())) {
+                        for(auto& b : g_state.browsers) {
+                            if(b.is_hidden) continue;
+
+                            vector<browser_profile*> visible;
+                            for(auto& p : b.profiles) {
+                                if(!p.is_hidden) visible.push_back(&p);
                             }
                             if(visible.empty()) continue;
 
                             if(visible.size() == 1) {
-                                if(ImGui::MenuItem(b->name.c_str())) {
-                                    visible[0]->add_rule(rule_line);
-                                    g_config.commit();
+                                if(ImGui::MenuItem(b.name.c_str())) {
+                                    add_structured_rule(*visible[0], new_rule);
+                                    g_config.serialize();
                                     is_open = false;
                                 }
                             } else {
-                                if(ImGui::BeginMenu(b->name.c_str())) {
-                                    for(const auto& inst : visible) {
-                                        if(ImGui::MenuItem(inst->get_best_display_name().c_str())) {
-                                            inst->add_rule(rule_line);
-                                            g_config.commit();
+                                if(ImGui::BeginMenu(b.name.c_str())) {
+                                    for(auto* p : visible) {
+                                        if(ImGui::MenuItem(b.get_best_display_name(*p).c_str())) {
+                                            add_structured_rule(*p, new_rule);
+                                            g_config.serialize();
                                             is_open = false;
                                         }
                                     }
@@ -210,26 +350,27 @@ namespace bt::ui {
                         r.scope = match_scope::domain;
                         browser_submenu(
                             fmt::format(ICON_MD_ADD_CIRCLE " Add rule for '{}'", url_host),
-                            r.to_line());
+                            r);
                     }
                     if(!cp.process_name.empty()) {
                         match_rule r{cp.process_name};
                         r.loc = match_location::process_name;
                         browser_submenu(
                             fmt::format(ICON_MD_ADD_CIRCLE " Add rule for process '{}'", cp.process_name),
-                            r.to_line());
+                            r);
                     }
                     ImGui::Separator();
                     if(ImGui::MenuItem(ICON_MD_CONTENT_COPY " Copy URL")) {
-                        win32::os::set_clipboard_text(cp.url);
+                        clipboard::set_text(cp.url);
                         is_open = false;
                     }
                     ImGui::EndPopup();
                 }
             }
 
+            w::toast_render_frame();
+
             return is_open;
         });
     }
-
 }
