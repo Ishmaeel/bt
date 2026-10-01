@@ -21,6 +21,12 @@ namespace bt::ui {
         app->initial_theme_id = g_state.ui_theme;
         app->can_resize = false;
 
+        // extract hostname for quick rule creation
+        {
+            std::string proto, path;
+            match_rule::parse_url(cp.url, proto, url_host, path);
+        }
+
         app->always_on_top = true;
         app->chrome = system_chrome::headerless;
         app->hide_from_taskbar = true;
@@ -107,6 +113,17 @@ namespace bt::ui {
             app->move({(mon_mid.width - wnd_size_anim.width / 2),
                                     (mon_mid.height - wnd_size_anim.height)});
         } else if(stage == anim_stage::shrink) {
+            // if a popup is open, reverse back to show so the toast stays alive
+            if(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
+                stage = anim_stage::show;
+                show_timer = 0.0f;
+                wnd_size_anim.width = wnd_size.width;
+                app->resize(wnd_size_anim);
+                app->move({(mon_mid.width - wnd_size_anim.width / 2),
+                                        (mon_mid.height - wnd_size_anim.height)});
+                return;
+            }
+
             float move = (wnd_size.width / g_state.toast.anim_duration) * ImGui::GetIO().DeltaTime;
             wnd_size_anim.width -= move;
             // don't let size to be 0
@@ -122,9 +139,12 @@ namespace bt::ui {
                                         (mon_mid.height - wnd_size_anim.height)});
             }
         } else if(stage == anim_stage::show) {
-            show_timer += ImGui::GetIO().DeltaTime;
-            if(show_timer >= g_state.toast.visible_seconds) {
-                stage = anim_stage::shrink;
+            // pause timer while a popup is open
+            if(!ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
+                show_timer += ImGui::GetIO().DeltaTime;
+                if(show_timer >= g_state.toast.visible_seconds) {
+                    stage = anim_stage::shrink;
+                }
             }
         }
     }
@@ -277,6 +297,73 @@ namespace bt::ui {
                 // check if mouse cursor is over the window to pause the timer
                 if(is_hovered) {
                     show_timer = 0.0f;
+                }
+
+                // adds new_rule to profile's rule list, skipping duplicates (mirrors browser_profile::add_rule)
+                auto add_structured_rule = [](browser_profile& p, const match_rule& new_rule) {
+                    for(const auto& r : p.rules) {
+                        if(r == new_rule) return;
+                    }
+                    p.rules.push_back(new_rule);
+                };
+
+                // builds a submenu listing all visible browsers/profiles;
+                // on selection, adds new_rule to that profile and closes the toast
+                auto browser_submenu = [&](const string& label, const match_rule& new_rule) {
+                    if(ImGui::BeginMenu(label.c_str())) {
+                        for(auto& b : g_state.browsers) {
+                            if(b.is_hidden) continue;
+
+                            vector<browser_profile*> visible;
+                            for(auto& p : b.profiles) {
+                                if(!p.is_hidden) visible.push_back(&p);
+                            }
+                            if(visible.empty()) continue;
+
+                            if(visible.size() == 1) {
+                                if(ImGui::MenuItem(b.name.c_str())) {
+                                    add_structured_rule(*visible[0], new_rule);
+                                    g_config.serialize();
+                                    is_open = false;
+                                }
+                            } else {
+                                if(ImGui::BeginMenu(b.name.c_str())) {
+                                    for(auto* p : visible) {
+                                        if(ImGui::MenuItem(b.get_best_display_name(*p).c_str())) {
+                                            add_structured_rule(*p, new_rule);
+                                            g_config.serialize();
+                                            is_open = false;
+                                        }
+                                    }
+                                    ImGui::EndMenu();
+                                }
+                            }
+                        }
+                        ImGui::EndMenu();
+                    }
+                };
+
+                if(ImGui::BeginPopupContextWindow()) {
+                    if(!url_host.empty()) {
+                        match_rule r{url_host};
+                        r.scope = match_scope::domain;
+                        browser_submenu(
+                            format(ICON_MD_ADD_CIRCLE " Add rule for '{}'", url_host),
+                            r);
+                    }
+                    if(!cp.process_name.empty()) {
+                        match_rule r{cp.process_name};
+                        r.loc = match_location::process_name;
+                        browser_submenu(
+                            format(ICON_MD_ADD_CIRCLE " Add rule for process '{}'", cp.process_name),
+                            r);
+                    }
+                    ImGui::Separator();
+                    if(ImGui::MenuItem(ICON_MD_CONTENT_COPY " Copy URL")) {
+                        clipboard::set_text(cp.url);
+                        is_open = false;
+                    }
+                    ImGui::EndPopup();
                 }
             }
 

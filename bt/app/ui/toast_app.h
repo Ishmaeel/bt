@@ -3,6 +3,7 @@
 #include "grey.h"
 #include "../browser.h"
 #include "../click_payload.h"
+#include "../match_rule.h"
 #include "url.h"
 
 namespace bt::ui {
@@ -34,6 +35,8 @@ namespace bt::ui {
         float icon_size;
         float show_timer{0.0f};
         bool is_hovered{false};
+
+        std::string url_host;   // extracted hostname, used for quick rule creation
 
         std::unique_ptr<grey::app> app;
         bool is_open{true};
